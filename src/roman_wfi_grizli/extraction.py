@@ -135,6 +135,34 @@ def _cutout(science, error, dq, bad_bits, contamination, axis, centers, cross_ce
     return x, y, cross_pixels, values, rms, contam, valid, neighbor
 
 
+def _validate_images(science, error, dq, bad_bits, contamination, min_profile_coverage):
+    science = np.asarray(science)
+    error = np.asarray(error)
+    if science.ndim != 2 or science.shape != error.shape or 0 in science.shape:
+        raise ValueError("science and one-sigma error must be matching 2D arrays")
+    if dq is not None:
+        dq = np.asarray(dq)
+        if dq.shape != science.shape or not np.issubdtype(dq.dtype, np.integer):
+            raise ValueError("DQ must be an integer array with the same shape as science")
+    if contamination is not None:
+        contamination = np.asarray(contamination)
+        if contamination.shape != science.shape:
+            raise ValueError("contamination must have the same shape as science")
+    if not isinstance(bad_bits, (int, np.integer)) or not 0 <= bad_bits <= np.iinfo(np.uint64).max:
+        raise ValueError("bad_bits must be an unsigned integer mask")
+    if not 0 <= min_profile_coverage <= 1:
+        raise ValueError("minimum profile coverage must be between zero and one")
+    return science, error, dq, contamination
+
+
+def calibrate(result, absflux, detector):
+    """Apply a Roman ABSFLUX response on this source's native wavelength bins."""
+    response = absflux.response(detector, result.wavelength, result.wave_hi - result.wave_lo)
+    good = np.isfinite(response) & (response > 0)
+    result.flux = np.divide(result.rate, response, out=np.full_like(response, np.nan), where=good)
+    result.flux_error = np.divide(result.rate_error, response, out=np.full_like(response, np.nan), where=good)
+
+
 def extract(science, error, trace, *, dq=None, bad_bits=0xFFFFFFFF, contamination=None,
             neighbor_profile=None, sigma=None, half_width=5, background_width=5,
             min_profile_coverage=0.5):
@@ -159,18 +187,8 @@ def extract(science, error, trace, *, dq=None, bad_bits=0xFFFFFFFF, contaminatio
     """
     from grizli.model import GrismDisperser
 
-    science = np.asarray(science)
-    error = np.asarray(error)
-    if science.ndim != 2 or science.shape != error.shape or 0 in science.shape:
-        raise ValueError("science and one-sigma error must be matching 2D arrays")
-    if dq is not None:
-        dq = np.asarray(dq)
-        if dq.shape != science.shape or not np.issubdtype(dq.dtype, np.integer):
-            raise ValueError("DQ must be an integer array with the same shape as science")
-    if contamination is not None:
-        contamination = np.asarray(contamination)
-        if contamination.shape != science.shape:
-            raise ValueError("contamination must have the same shape as science")
+    science, error, dq, contamination = _validate_images(
+        science, error, dq, bad_bits, contamination, min_profile_coverage)
     if neighbor_profile is not None:
         neighbor_profile = np.asarray(neighbor_profile)
         if neighbor_profile.shape != science.shape:
@@ -178,13 +196,9 @@ def extract(science, error, trace, *, dq=None, bad_bits=0xFFFFFFFF, contaminatio
         if (neighbor_profile.dtype.kind not in "fiub" or np.any(neighbor_profile < 0)
                 or np.any(np.isinf(neighbor_profile))):
             raise ValueError("neighbor profile must contain nonnegative fractions or NaNs")
-    if not isinstance(bad_bits, (int, np.integer)) or not 0 <= bad_bits <= np.iinfo(np.uint64).max:
-        raise ValueError("bad_bits must be an unsigned integer mask")
     for width in (half_width, background_width):
         if not isinstance(width, (int, np.integer)) or width < 0:
             raise ValueError("extraction and background widths must be nonnegative integers")
-    if not 0 <= min_profile_coverage <= 1:
-        raise ValueError("minimum profile coverage must be between zero and one")
 
     axis, centers, cross_center, wave, lo, hi, sigma = _sample_trace(trace, science.shape, sigma)
     width = half_width + background_width
@@ -225,7 +239,7 @@ def extract(science, error, trace, *, dq=None, bad_bits=0xFFFFFFFF, contaminatio
             np.divide((neighbor * ivar).sum(axis=0), weight_sum, out=neighbor_mean, where=weight_sum > 0)
         centered_neighbor = neighbor - neighbor_mean
         neighbor_information = (centered_neighbor**2 * ivar).sum(axis=0)
-        active = np.any(neighbor > 0, axis=0)
+        active = np.any((neighbor > 0) & (ivar > 0), axis=0)
         unprojected_neighbor = (neighbor**2 * ivar).sum(axis=0)
         neighbor_fit = neighbor_information > 1e-12 * unprojected_neighbor
         neighbor_from_data = np.divide((centered_neighbor * signal * ivar).sum(axis=0),

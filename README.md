@@ -66,6 +66,53 @@ roman-wfi-quicklook outputs/g150.fits outputs/p127.fits -o outputs/quicklook.png
 
 Run either command with `--help` for aperture, masking, and display options.
 
+## Stellar registration
+
+Use `--registration-stars stars.csv` with `--sky`, `--xy` or `--components` to fit a position-dependent correction separately in each exposure. Supply measured **observed minus predicted** X and Y offsets of reliable stars relative to the unshifted OPTMODEL. This option takes the place of `--trace-offset`. The extractor uses measured matches you provide. It does not detect or identify stars.
+
+```bash
+roman-wfi-extract data/FILENAME_grism_cal.asdf \
+  --sky RA_DEG DEC_DEG --registration-stars stars.csv \
+  --reference-dir references --calibrate-flux -o outputs/registered.fits
+```
+
+- The required columns are `x,y,dx,dy` in zero-based L2 detector pixels. Here `x,y` are undispersed positions in this pointing. For several inputs, include `file` or `path` with a unique exposure basename on every row. Optional `accepted`, `star` and `detector` columns filter rejected matches and check identities. The EDF-N `blue_dy` column takes precedence over its coarse `dy`. With only PFAC `dy_blue,dy_red` the mean of the two edges is used.
+- At least four distinct stars must span a plane even after omitting one. Prefer six or more surrounding the target. Use independent stars with offsets measured against the same reference version and wavelength convention. Recompute the offsets if these change.
+- The fit evaluates the detector-to-V2/V3 distortion in the central pixel basis, measures its change in the dispersed position at the OPTMODEL reference wavelength, then fits an affine plane to the remaining offsets. This yields a local translation of the original curved trace. It does not calibrate dispersion as a function of wavelength.
+- Inspect `REGRMSX/Y` (leave-one-star-out RMS in pixels), `PLANRMSX/Y` (plane alone), `REGNSTAR`, `REGNEAR` (nearest star in pixels) and `REGEXTR` (outside the stellar convex hull) in each `SPECTRUM`. Set `--max-registration-rms X Y` to reject a run if either RMS exceeds your limit. A small RMS on stars can still hide a local offset. Check independent lines and repeats before interpreting a coadd.
+
+## Joint extraction of nearby sources
+
+Use one compact group of sources whose dispersed images overlap. For example, a `sources.csv` file can contain a Moffat profile for the lens and Gaussian profiles for its neighbours.
+
+```csv
+name,ra,dec,sigma,fwhm,beta
+lens,264.403222,72.9627402,,4.0,1.4
+A,264.401824,72.9629132,1.65,,
+B,264.403385,72.9631271,1.65,,
+C,264.404620,72.9625514,1.65,,
+D,264.402422,72.9624126,1.65,,
+```
+
+```bash
+roman-wfi-extract data/FILENAME_grism_cal.asdf \
+  --components sources.csv --registration-stars stars.csv \
+  --reference-dir references --calibrate-flux -o outputs/group
+roman-wfi-quicklook outputs/group/g150_lens.fits -o outputs/lens.png
+```
+
+In group mode `-o` is a directory. Each row gives a unique filename-safe name, ICRS degrees and optional widths in pixels. Leave profile columns blank to use `--sigma` or the default one-pixel Gaussian. The example widths are illustrative. Supply measured shapes for science use. Manual `--trace-offset` values shift every source in an exposure together. A fixed `--contamination` image can account for additional sources. Avoid including the same source twice. The single-neighbour template option is separate from group fitting.
+
+The solver uses each native pixel once and solves for all active amplitudes plus one constant sky per dispersion bin. The fitted rectangle spans the traces with `--half-width` + `--background-width` extra pixels on each side. That sum is also the half-width of each saved cutout. A zero background width disables the sky term. Coverage refers to the usable fraction of a component's profile in the fit rectangle. Rejected bins include unidentifiable components, insufficient profile coverage, and variance inflation of 25 or more relative to fitting an isolated profile with known sky.
+
+Each source has its own wavelength grid, flux calibration and output FITS. On valid pixels, `CONTAMINATION` contains the other fitted components plus any supplied fixed model. Subtract it and the fitted `background` from `SCIENCE` to inspect a single source. Rejected pixels have NaN contamination. The fitted rates and their uncertainties already marginalize over sky and neighbours. They condition on the registration, profile shapes and fixed model.
+
+The `*_component_covariance.fits` file contains a `COVARIANCE` array per exposure in (DN/s)². Match `EXTVER` and use the component order in `COMP`. Its first index is the integer detector coordinate along `DISPAXIS` minus `ROW0`, including for decreasing-Y prism spectra. Rejected or absent components have NaN covariance. Do not equate array indices on different components' wavelength grids.
+
+Python users can import `fit_registration`, `Component` and `extract_components` from `roman_wfi_grizli`. The low-level solver accepts a mapping of names to components with already registered traces and returns native rates, component covariance and detector indices. The CLI handles the optional ABSFLUX conversion and FITS writing. Fits are independent by exposure. The software does not infer a catalogue, fit a shared multi-roll spectrum or model higher orders automatically.
+
+Run the synthetic tests from the installed project root with `python -m unittest discover -s tests -v`.
+
 ## FITS products and calibration
 
 | Extension | Contents |
@@ -75,4 +122,4 @@ Run either command with `--help` for aperture, masking, and display options.
 | `DETECTOR_X`, `DETECTOR_Y` | Original detector pixel coordinates for the cutout samples. |
 | `COMBINED` | Inverse-variance wavelength-space combination for multiple exposures. In rate mode the density is DN/s/Å. Adjacent rebinned bins can be correlated. |
 
-Use `EXTVER` to match a per-exposure `SPECTRUM` table with its 2D cutouts. The extractor fits a pixel-integrated Gaussian profile and a local background. It assumes a compact source with an undispersed position on the selected detector. Fluxes from the commissioning ABSFLUX files are provisional. Spectroscopic flat-fielding, field-wide trace modeling, and precision wavelength calibration require additional work.
+Use `EXTVER` to match a per-exposure `SPECTRUM` table with its 2D cutouts. The default single-target fit uses a pixel-integrated Gaussian profile and a local background. The CLI expects undispersed positions on the selected detector. Fluxes from the commissioning ABSFLUX files are provisional. Spectroscopic flat-fielding, field-wide trace modeling, and precision wavelength calibration require additional work.

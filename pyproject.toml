@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "roman-wfi-grizli"
 version = "0.1.0"
-description = "Single-target Roman WFI slitless spectroscopy with Grizli"
+description = "Roman WFI slitless spectroscopy with stellar registration and joint Grizli extraction"
 readme = "README.md"
 requires-python = ">=3.11,<3.13"
 dependencies = [

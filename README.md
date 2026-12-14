@@ -4,6 +4,12 @@ Extract a 1D spectrum and its 2D trace at a known position in Roman WFI grism (G
 
 ## Workshop demos
 
+**New to slitless spectroscopy?** Start with [Your first Roman spectrum](first_spectrum.ipynb). Follow one sky position from a MAST search through stellar registration to a 2D trace and 1D spectrum. Then fit a bright neighbour and check which part of the spectrum changes. The example uses one G150 exposure (about 215 MB) and a small Gaia DR3 catalogue. Replace one cell to try your own G150 or P127 file.
+
+[See the trace check](examples/first_spectrum/registration.png) · [Compare the two extractions](examples/first_spectrum/comparison.png)
+
+For multiple exposures or a crowded field, continue with these examples.
+
 1. [Extract a Roman quasar](quasar.ipynb) combines four grism and prism exposures (about 850 MB) and plots Hβ and [O III]. Set `compare_gaia = True` to compare `get_trace` predictions using Gaia and the supplied offsets for the first exposure of each disperser. The extraction keeps the supplied offsets. In our test the second prism exposure yielded only four consistent Gaia matches.
 2. [Separate the PFAC lens and four lensed images](lens.ipynb) fits five overlapping spectra with bundled stellar matches or fresh Gaia measurements. It also shows how to select neighbours from a catalogue and inspect `order_mask`. Run the [Python script](lens.py) for the five spectra and [summary plot](examples/pfac_lens/preview.png).
 
@@ -15,7 +21,7 @@ The package accepts Python 3.11–3.14 and NumPy 1.26 or 2.x. Python 3.13 and 3.
 python3.12 -m venv .venv
 source .venv/bin/activate
 python -m pip install -e '.[notebook]'
-jupyter lab quasar.ipynb
+jupyter lab first_spectrum.ipynb
 ```
 
 For the command-line tools alone, use `python -m pip install .`. Grizli is built from source by pip. A C compiler may be needed on your platform. The extraction uses Grizli's optimal weighting with Roman's own trace and wavelength model. [Grizli installation](https://grizli.readthedocs.io/en/stable/grizli/install.html)
@@ -136,7 +142,7 @@ roman-wfi-extract data/FILENAME_prism_cal.asdf \
 roman-wfi-quicklook outputs/g150.fits outputs/p127.fits -o outputs/quicklook.png
 ```
 
-- **Trace registration.** `--trace-offset` adds `DX DY` to the dispersed trace in detector pixels. You can omit it for an initial check. The commissioning models can predict traces many pixels from their measured locations. Check the 2D trace and estimate offsets from nearby stellar traces or an independent wavelength reference before interpreting a spectrum. The workshop notebook supplies offsets measured for its specific exposures. Use `--xy X Y` for a known zero-based **undispersed** detector position, once per exposure.
+- **Trace registration.** `--trace-offset` adds `DX DY` to the dispersed trace in detector pixels. You can omit it for an initial check. The commissioning models can predict traces many pixels from their measured locations. Check the 2D trace and estimate offsets from nearby stellar traces or an independent wavelength reference before interpreting a spectrum. The [first spectrum notebook](first_spectrum.ipynb) measures offsets from stars. The [quasar notebook](quasar.ipynb) supplies offsets specific to its exposures. Use `--xy X Y` for a known zero-based **undispersed** detector position, once per exposure.
 - **Contamination.** `--contamination` subtracts a detector-aligned rate model in DN/s. `--neighbor-profile` instead fits a single neighboring trace jointly when given its detector-aligned profile fractions. Supply one FITS model or profile per exposure. The aperture and sidebands must cover enough of the neighbor to constrain it. Direct imaging is optional and can help identify neighbors.
 - **Quicklook.** The 1D and 2D panels share a wavelength axis. Use `--image F146 path/to/mosaic.asdf` or a celestial WCS FITS image for a cutout, `--feature` to select a zoom center in µm, and `--redshift` to mark candidate lines at a known redshift. The compass gives the blue-to-red dispersion direction in degrees east of north.
 

@@ -2,9 +2,10 @@
 
 Extract a 1D spectrum and its 2D trace at a known position in Roman WFI grism (G150) or prism (P127) Level 2 rate images. Combine exposures of the same disperser, including different roll angles, and inspect both dispersers in one quicklook.
 
-## Workshop notebook
+## Workshop demos
 
-Start with [Extract a Roman quasar](quasar.ipynb). The notebook downloads four public Roman exposures and the matching commissioning reference files, extracts both spectra, and plots the Hβ and [O III] region. The four exposures take about 850 MB of disk space. The notebook caches downloads and provides an optional Roman direct-image cutout.
+1. [Extract a Roman quasar](quasar.ipynb) combines grism and prism observations and plots Hβ and [O III]. The notebook caches four public exposures (about 850 MB) and offers an optional direct-image cutout.
+2. [Separate the PFAC lens and four lensed images](lens.ipynb) uses stars to register the traces and fits five overlapping spectra. Run the same demo as a [Python script](lens.py) or [preview the result](examples/pfac_lens/preview.png).
 
 ## Install
 
@@ -18,6 +19,19 @@ jupyter lab quasar.ipynb
 ```
 
 For the command-line tools alone, use `python -m pip install .`. Grizli is built from source by pip. A C compiler may be needed on your platform. The extraction uses Grizli's optimal weighting with Roman's own trace and wavelength model. [Grizli installation](https://grizli.readthedocs.io/en/stable/grizli/install.html)
+
+## PFAC lens demo
+
+From the installed checkout, run the script or open `jupyter lab lens.ipynb` for a walkthrough.
+
+```bash
+python lens.py
+```
+
+The script downloads four G150 exposures from program 1088 (about 855 MB) into `data/` and caches the two CRDS references in `references/`. To use existing files, pass `--offline --data-dir PATH_TO_L2 --reference-dir PATH_TO_REFERENCES`. The output directory defaults to `outputs/lens/`. Use `--output-dir` to keep another run or `--overwrite` to replace the demo products.
+
+- **Stellar registration** uses [44 stellar matches](examples/pfac_lens/stars.csv) across four dithers. The 2MASS stars have Gaia DR3 positions propagated to the observing epoch. Their offsets were measured against `roman_wfi_grism_optmodel_ctx0001.yaml` on RomanCal 1.2.0 data with context `roman_0104.pmap`. The bars compare the two-dimensional leave-one-star-out RMS with and without GWCS distortion. Expect extrapolation warnings in all four exposures because the lens lies outside the stellar convex hull.
+- **Joint extraction** fits the [lens and images A–D](examples/pfac_lens/components.csv) plus sky on each detector row. Inspect `lens.png`, the five `g150_*.fits` spectra and `g150_component_covariance.fits`. In the figure, follow image B's [O III] λ5007 from 1.5207 µm on B's wavelength scale to about 1.5070 µm on the lens scale. The lens and B share pixels there, so use caution interpreting any apparent foreground line. An unmodelled trace remains near −18 pixels.
 
 ## Get the data
 

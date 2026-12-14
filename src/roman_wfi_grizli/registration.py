@@ -1,9 +1,11 @@
 """Local trace registration from stellar residuals and the WFI L2 GWCS."""
 
 import csv
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 
+from astropy.table import Table
 import numpy as np
 from scipy.optimize import least_squares
 from scipy.spatial import ConvexHull
@@ -46,6 +48,8 @@ def distortion_basis(wcs, xy):
 def _change(model, detector, wcs, xy):
     """Change in the *dispersed* reference position in detector pixels."""
     def reference(points):
+        if hasattr(model, "reference_positions"):
+            return model.reference_positions(detector, points)
         result = []
         for x, y in points:
             trace = model.trace(detector, x, y, wavelength=[model.reference_wavelength])
@@ -77,9 +81,13 @@ class Registration:
 
     def offset(self, x, y):
         """Return the full DX,DY to add once to the uncorrected OPTMODEL trace."""
-        point = np.array([[x, y]], dtype=float)
-        change = _change(self.model, self.detector, self.wcs, point)
-        return (change + _design(point) @ self.coefficients)[0]
+        return self.offsets([[x, y]])[0]
+
+    def offsets(self, xy):
+        """Compute detector translations for a catalogue of (x, y) positions."""
+        xy = np.asarray(xy, dtype=float)
+        change = _change(self.model, self.detector, self.wcs, xy)
+        return change + _design(xy) @ self.coefficients
 
     def extrapolated(self, x, y):
         """Whether the direct position falls outside the stellar convex hull."""
@@ -132,20 +140,24 @@ def fit_registration(model, detector, wcs, xy, offsets, *, robust=False):
 
 
 def read_stars(path, exposure, *, require_file=False):
-    """Read accepted stars matching an exposure from a CSV, including EDF-N/PFAC formats."""
+    """Read accepted stars from a measured Astropy table or an EDF-N/PFAC style CSV."""
     positions, offsets, ids = [], [], set()
-    with Path(path).open(newline="", encoding="utf-8-sig") as stream:
-        rows = csv.DictReader(stream)
-        columns = set(rows.fieldnames or ())
+    table = isinstance(path, Table)
+    with nullcontext(path) if table else Path(path).open(newline="", encoding="utf-8-sig") as stream:
+        rows = stream if table else csv.DictReader(stream)
+        columns = set(rows.colnames if table else rows.fieldnames or ())
+        if table:
+            path = "stellar table"
         if require_file and not columns.intersection({"file", "path"}):
             raise ValueError("Multi-exposure star tables need a file or path column.")
-        for line, row in enumerate(rows, 2):
+        for line, record in enumerate(rows, 2):
+            row = dict(record) if table else record
             filename = row.get("file") or row.get("path")
             if filename and Path(filename).name != exposure.path.name:
                 continue
             if not filename and columns.intersection({"file", "path"}):
                 raise ValueError(f"{path}:{line}: missing exposure filename.")
-            accepted = (row.get("accepted", "true") or "").lower().strip()
+            accepted = str(row.get("accepted", "true")).lower().strip()
             if accepted in ("0", "false", "no"):
                 continue
             if accepted not in ("1", "true", "yes"):

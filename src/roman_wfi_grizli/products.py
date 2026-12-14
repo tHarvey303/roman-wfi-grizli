@@ -62,18 +62,25 @@ class Exposure:
     wcs: object
     roll: float | None
     context: str | None
+    obstime: object | None = None
 
-    def detector_position(self, sky):
+    def detector_position(self, sky, *, allow_off_detector=False):
         """Project one ICRS coordinate onto this exposure's undispersed frame."""
         if self.wcs is None:
             raise ValueError(f"{self.path.name} has no WCS. Supply --xy for this exposure.")
         x, y = self.wcs.invert(*sky, with_bounding_box=False)
-        return self.check_position((x, y))
+        return self.check_position((x, y), allow_off_detector=allow_off_detector)
 
-    def check_position(self, xy):
-        x, y = (float(value) for value in xy)
+    def on_detector(self, x, y):
+        """Test zero-based pixel centres against the outer detector edges."""
         ny, nx = self.science.shape
-        if not (-0.5 <= x < nx - 0.5 and -0.5 <= y < ny - 0.5):
+        return (x >= -.5) & (x < nx - .5) & (y >= -.5) & (y < ny - .5)
+
+    def check_position(self, xy, *, allow_off_detector=False):
+        x, y = (float(value) for value in xy)
+        if not np.isfinite([x, y]).all():
+            raise ValueError(f"Nonfinite detector position in {self.path.name}.")
+        if not allow_off_detector and not self.on_detector(x, y):
             raise ValueError(f"Target ({x:.2f}, {y:.2f}) is outside {self.path.name}'s WFI detector.")
         return x, y
 
@@ -110,7 +117,9 @@ def open_exposure(path, *, element=None, lazy=False):
         planes = image["data"], image["err"], image["dq"]
         if not lazy:
             planes = tuple(map(np.asarray, planes))
+        timing = meta.get("exposure", {})
         yield Exposure(
             path, selected, detector, *planes, meta.get("wcs"), roll,
             meta.get("ref_file", {}).get("crds", {}).get("context"),
+            timing.get("mid_time", timing.get("start_time")),
         )

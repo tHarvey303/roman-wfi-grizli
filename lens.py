@@ -6,7 +6,6 @@ downloads about 855 MB. Use --offline to require previously staged files.
 
 import argparse
 from contextlib import ExitStack
-import csv
 from pathlib import Path
 import warnings
 
@@ -21,16 +20,24 @@ CATALOGS = Path(__file__).resolve().parent / "examples" / "pfac_lens"
 STARS = CATALOGS / "stars.csv"
 COMPONENTS = CATALOGS / "components.csv"
 ARCHIVE = "s3://stpubdata/roman/public/1088/L2"
+EXPOSURES = tuple(f"r0108801001001011001_{seq:04d}_wfi{det:02d}_grism_cal.asdf"
+                  for seq, det in ((18, 4), (33, 1), (38, 1), (43, 4)))
 # The stellar offsets were measured relative to this particular optical model.
 OPTMODEL = "roman_wfi_grism_optmodel_ctx0001.yaml"
 ABSFLUX = "roman_wfi_grism_absflux_0001.asdf"
 OIII = (1.5062, 1.5207)  # Approximate [O III] doublet positions in the lensed images, µm.
 
 
-def extract_lens(data, references, output, *, offline=False, overwrite=False):
+def extract_lens(data, references, output, *, offline=False, overwrite=False,
+                 gaia=False, gaia_catalogue=None):
     """Use one full-band exposure per dither, each with its own stellar matches."""
-    with STARS.open(newline="") as stream:
-        files = list(dict.fromkeys(row["file"] for row in csv.DictReader(stream)))
+    if gaia and (offline or gaia_catalogue is not None):
+        raise ValueError("Online Gaia lookup conflicts with offline mode or a local Gaia catalogue.")
+    if gaia or gaia_catalogue is not None:
+        registration = ["--gaia"] if gaia else ["--gaia-catalogue", str(gaia_catalogue)]
+        registration += ["--save-registration-stars", str(output / "gaia_stars.csv")]
+    else:
+        registration = ["--registration-stars", str(STARS)]
 
     def stage(directory, archive, name):
         path = directory / name
@@ -41,7 +48,7 @@ def extract_lens(data, references, output, *, offline=False, overwrite=False):
         print(f"Downloading {name}", flush=True)
         return download(f"{archive}/{name}", path)
 
-    exposures = [stage(data, ARCHIVE, name) for name in files]
+    exposures = [stage(data, ARCHIVE, name) for name in EXPOSURES]
     model = stage(references, CRDS_REFERENCES, OPTMODEL)
     response = stage(references, CRDS_REFERENCES, ABSFLUX)
 
@@ -51,7 +58,7 @@ def extract_lens(data, references, output, *, offline=False, overwrite=False):
     # are example quality cuts in X and Y pixels for these four exposures.
     args = [
         *map(str, exposures), "--optmodel", str(model), "--absflux", str(response),
-        "--registration-stars", str(STARS), "--max-registration-rms", "1", "2",
+        *registration, "--max-registration-rms", "1", "2",
         "--components", str(COMPONENTS), "--half-width", "14",
         "--output", str(output),
     ]
@@ -118,7 +125,7 @@ def make_figure(output):
                     for name in ("A", "B", "C", "D", "lens")}
         lens = products["lens"]
         headers = [h.header for h in lens if h.name == "SPECTRUM"]
-        if any(h.get("CRDS_CTX") != "roman_0104.pmap" for h in headers):
+        if "REGCAT" not in lens[0].header and any(h.get("CRDS_CTX") != "roman_0104.pmap" for h in headers):
             warnings.warn("The L2 context differs from the stellar measurements. Check the WCS "
                           "and remeasure offsets if it changed.")
 
@@ -198,6 +205,9 @@ def main():
     parser.add_argument("--reference-dir", type=Path, default=Path("references"))
     parser.add_argument("--output-dir", type=Path, default=Path("outputs/lens"))
     parser.add_argument("--offline", action="store_true", help="use only existing inputs")
+    stars = parser.add_mutually_exclusive_group()
+    stars.add_argument("--gaia", action="store_true", help="query Gaia DR3 and measure new stellar offsets")
+    stars.add_argument("--gaia-catalogue", type=Path, help="measure offsets from local Gaia DR3 sources")
     parser.add_argument("--overwrite", action="store_true", help="replace previous demo products")
     args = parser.parse_args()
     figure = args.output_dir / "lens.png"
@@ -205,8 +215,9 @@ def main():
         parser.error(f"{figure} already exists. Use --overwrite to replace it.")
     try:
         extract_lens(args.data_dir, args.reference_dir, args.output_dir,
-                     offline=args.offline, overwrite=args.overwrite)
-    except OSError as error:
+                     offline=args.offline, overwrite=args.overwrite,
+                     gaia=args.gaia, gaia_catalogue=args.gaia_catalogue)
+    except (OSError, ValueError) as error:
         parser.exit(1, f"{error}\n")
     make_figure(args.output_dir).savefig(figure, dpi=140)
     print(figure)

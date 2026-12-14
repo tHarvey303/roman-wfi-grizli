@@ -103,6 +103,17 @@ class OpticalModel:
         if self._transform not in {"linear", "log"}:
             raise ValueError(f"{self.path} has unsupported wavelength transform {self._transform!r}")
 
+    @property
+    def orders(self):
+        """Only orders with a complete coefficient set, excluding placeholders."""
+        return tuple(sorted(int(k.replace("m", "-")) for k, v in self._orders.items()
+                            if v and all(v.get(key) is not None for key in self._coefficient_keys)))
+
+    def reference_positions(self, detector, xy):
+        """Batch the first-order reference positions needed for stellar registration."""
+        t = self.trace(detector, *xy.T, wavelength=[self.reference_wavelength])
+        return np.column_stack((t.x[:, 0], t.y[:, 0]))
+
     def trace(
         self, detector, x, y, *, order=1, wavelength=None, output_detector=None
     ) -> Trace:
@@ -112,7 +123,8 @@ class OpticalModel:
         pointing as the exposure. Integer pixels are pixel centers.
         The output detector defaults to the input detector and can be set for
         a trace reaching a neighboring detector. Samples off the output SCA
-        are retained for the caller to clip against detector bounds.
+        are retained for the caller to clip against detector bounds. For
+        matching arrays of positions, the last output axis is wavelength.
         """
         source_sca = _detector_number(detector)
         target_sca = source_sca if output_detector is None else _detector_number(output_detector)
@@ -141,13 +153,14 @@ class OpticalModel:
                 f"Expected wavelengths within [{self.wavelength_min}, "
                 f"{self.wavelength_max}] Angstrom"
             )
+        x, y = np.broadcast_arrays(np.asarray(x, dtype=float), np.asarray(y, dtype=float))
         if not np.all(np.isfinite([x, y])):
             raise ValueError("The undispersed detector position must be finite")
 
-        pixel_sign = np.array([self._x_sign, 1])
-        offsets = (np.array([x, y]) - self._center) * pixel_sign
-        source_mm = self._sca_centers[source_sca] + offsets / self._plate_scale
-        focal_x, focal_y = source_mm * (self._plate_scale * self._pixel_scale / 3600)
+        sx, sy = self._sca_centers[source_sca]
+        scale = self._plate_scale * self._pixel_scale / 3600
+        focal_x = (sx + self._x_sign * (x - self._center[0]) / self._plate_scale) * scale
+        focal_y = (sy + (y - self._center[1]) / self._plate_scale) * scale
         ref_x = polyval2d(focal_x, focal_y, xmap)
         ref_y = polyval2d(focal_x, focal_y, ymap)
 
@@ -167,13 +180,10 @@ class OpticalModel:
         ids = [polyval2d(field_x, field_y, term) for term in dispersion]
         crv = [polyval2d(field_x, field_y, term) for term in curvature]
         delta_y = polyval(spectral_coord, ids)
-        delta_x = polyval(delta_y, crv)
-        trace_mm = np.stack([ref_x + delta_x * trace_scale, ref_y + delta_y * trace_scale])
-
-        relative_mm = trace_mm - self._sca_centers[target_sca][:, None]
-        trace_x, trace_y = self._center[:, None] + (
-            pixel_sign[:, None] * self._plate_scale * relative_mm
-        )
+        delta_x = polyval(delta_y, np.asarray(crv)[..., None], tensor=False)
+        tx, ty = self._sca_centers[target_sca]
+        trace_x = self._center[0] + self._x_sign * self._plate_scale * (ref_x[..., None] + delta_x * trace_scale - tx)
+        trace_y = self._center[1] + self._plate_scale * (ref_y[..., None] + delta_y * trace_scale - ty)
         if not np.all(np.isfinite([trace_x, trace_y])):
             raise ValueError(f"Nonfinite trace from {self.path} for detector {detector}")
         return Trace(wavelength, trace_x, trace_y)
@@ -185,28 +195,55 @@ def _bundled_model(element):
         return OpticalModel(path)
 
 
-def get_trace(filename, ra, dec, *, wavelength=None, registration_stars=None):
-    """Return (xpix, ypix, wavelength) arrays for a first-order G150 or P127 trace.
+def _check_footprint(exp, x, y, trace):
+    """Keep extrapolated direct positions only when the dispersed trace is visible."""
+    if exp.on_detector(x, y):
+        return
+    if not exp.on_detector(trace.x, trace.y).any():
+        raise ValueError(f"Target and trace are outside {exp.path.name}'s WFI detector.")
+    warnings.warn(f"{exp.path.name}: direct position outside the detector, extrapolating the WCS.",
+                  stacklevel=3)
+
+
+def _target_trace(exp, model, ra, dec, stars, *, order=1, wavelength=None, allow_off_detector=True):
+    """Predict a target and retain its stellar fit to register the rest of the field."""
+    x, y = exp.detector_position((ra, dec), allow_off_detector=allow_off_detector)
+    fit = None
+    dx = dy = 0.
+    if stars is not None:
+        fit = fit_registration(model, exp.detector, exp.wcs, *read_stars(stars, exp))
+        dx, dy = fit.offset(x, y)
+        if fit.extrapolated(x, y):
+            warnings.warn("Extrapolating registration outside the stellar hull.", stacklevel=3)
+
+    def predict(wave):
+        t = model.trace(exp.detector, x, y, order=order, wavelength=wave)
+        return Trace(t.wavelength, t.x + dx, t.y + dy)
+
+    trace = predict(wavelength)
+    if not exp.on_detector(x, y):
+        # A requested line can miss the chip even if the full trace crosses it.
+        _check_footprint(exp, x, y, trace if wavelength is None else predict(None))
+    return trace, fit
+
+
+def get_trace(filename, ra, dec, *, order=1, wavelength=None, registration_stars=None,
+              clip=False, allow_off_detector=True):
+    """Return (xpix, ypix, wavelength) arrays for G150 (0, 1, 2) or P127 (1).
 
     Give ICRS degrees and optionally wavelengths in Å. Pixels are zero-based
-    on the input detector. The direct position must lie on it, but the trace
-    can extend off its edges. Supply a stellar match CSV to register the trace.
+    on the input detector. Set clip=True for on-detector samples only.
+    An off-detector direct position requires an intersecting trace. The
+    stellar match CSV or measure_gaia_stars table supplies first-order shifts,
+    approximate for other orders.
     """
     from .products import open_exposure
 
     with open_exposure(filename, lazy=True) as exp:
-        x, y = exp.detector_position((ra, dec))
-        model = _bundled_model(exp.element)
-        trace = model.trace(exp.detector, x, y, wavelength=wavelength)
-        if registration_stars is None:
-            return trace.x, trace.y, trace.wavelength
-
-        xy, offsets = read_stars(registration_stars, exp)
-        fit = fit_registration(model, exp.detector, exp.wcs, xy, offsets)
-        if fit.extrapolated(x, y):
-            warnings.warn("Extrapolating registration outside the stellar hull.", stacklevel=2)
-        dx, dy = fit.offset(x, y)
-        return trace.x + dx, trace.y + dy, trace.wavelength
+        trace, _ = _target_trace(exp, _bundled_model(exp.element), ra, dec, registration_stars,
+                                 order=order, wavelength=wavelength, allow_off_detector=allow_off_detector)
+        keep = exp.on_detector(trace.x, trace.y) if clip else slice(None)
+        return trace.x[keep], trace.y[keep], trace.wavelength[keep]
 
 
 class AbsoluteFlux:

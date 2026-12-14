@@ -4,8 +4,8 @@ Extract a 1D spectrum and its 2D trace at a known position in Roman WFI grism (G
 
 ## Workshop demos
 
-1. [Extract a Roman quasar](quasar.ipynb) combines grism and prism observations and plots Hβ and [O III]. The notebook caches four public exposures (about 850 MB) and offers an optional direct-image cutout.
-2. [Separate the PFAC lens and four lensed images](lens.ipynb) uses stars to register the traces and fits five overlapping spectra. Run the same demo as a [Python script](lens.py) or [preview the result](examples/pfac_lens/preview.png).
+1. [Extract a Roman quasar](quasar.ipynb) combines four grism and prism exposures (about 850 MB) and plots Hβ and [O III]. Set `compare_gaia = True` to compare `get_trace` predictions using Gaia and the supplied offsets for the first exposure of each disperser. The extraction keeps the supplied offsets. In our test the second prism exposure yielded only four consistent Gaia matches.
+2. [Separate the PFAC lens and four lensed images](lens.ipynb) fits five overlapping spectra with bundled stellar matches or fresh Gaia measurements. It also shows how to select neighbours from a catalogue and inspect `order_mask`. Run the [Python script](lens.py) for the five spectra and [summary plot](examples/pfac_lens/preview.png).
 
 ## Install
 
@@ -31,11 +31,52 @@ filename = "data/r0108801001001011001_0018_wfi04_grism_cal.asdf"
 xpix, ypix, wave = get_trace(filename, 264.403222, 72.9627402)
 ```
 
-Give RA and Dec in ICRS degrees. The three arrays contain zero-based detector X, Y and wavelength in Å for the first order. Pass `wavelength=[15207.0]` to evaluate a specific wavelength. The undispersed position must be on the detector. The returned trace can extend beyond its edges.
+Give RA and Dec in ICRS degrees. The arrays contain zero-based detector X, Y and wavelength in Å. First order is the default. G150 supports orders 0, 1 and 2. P127 supports order 1. Pass `wavelength=[15207.0]` to evaluate a specific wavelength.
 
-The bundled models have ground calibration. To apply [stellar registration](#stellar-registration), pass `registration_stars="examples/pfac_lens/stars.csv"` for this exposure or supply your own matching CSV for another exposure.
+```python
+# Keep only the second-order samples that land on this detector.
+x2, y2, wave2 = get_trace(filename, 264.403222, 72.9627402, order=2, clip=True)
+```
+
+By default the arrays span the full model grid. The direct position can lie outside the detector if the dispersed trace intersects it. Such positions require WCS extrapolation and generate a warning. Use `allow_off_detector=False` for the strict direct-position check. Clipping uses pixel edges and preserves wavelength order.
+
+The bundled models have ground calibration. For [stellar registration](#stellar-registration), pass `registration_stars="examples/pfac_lens/stars.csv"` for this exposure or measure new matches with `measure_gaia_stars`.
+
+## Find and fit contaminating sources
+
+Use the [PFAC catalogue](examples/pfac_lens/components.csv) and [stellar matches](examples/pfac_lens/stars.csv) with the exposure above.
+
+```python
+from roman_wfi_grizli import find_contaminants
+
+hits = find_contaminants(
+    filename, 264.403222, 72.9627402, "examples/pfac_lens/components.csv",
+    orders=(0, 1, 2), padding=14, registration_stars="examples/pfac_lens/stars.csv",
+)
+print(hits["id", "order", "min_sep_px", "wave_lo", "wave_hi"])
+```
+
+Supply a CSV or Astropy table with `ra,dec` and an optional `id` or `name`. Include surrounding sources even when their direct positions fall outside the detector. Omit `orders` to search all orders supported by the disperser. The search excludes the target's first order at matching coordinates. Use `target_id` for a catalogue position that differs slightly. Keep the target in the catalogue to check its other orders.
+
+Each result covers a contiguous set of complete detector rows where both trace centres land on the chip within `padding` pixels of each other in X. The table gives the catalogue row `index`, inclusive `row_lo,row_hi`, minimum separation, and two wavelength intervals in Å. Read `wave_lo,wave_hi` on the target grid and `source_wave_lo,source_wave_hi` on the contaminant grid. Check `off_detector` and `reg_extrapolated` for extrapolation at the contaminant. These are geometric predictions. Brightness, PSF wings and detector masks also affect the measured contamination.
+
+To select and fit first-order neighbours independently in each exposure, run from the checkout after staging the lens data.
+
+```bash
+mkdir -p outputs
+roman-wfi-extract data/r0108801001001011001_0018_wfi04_grism_cal.asdf \
+  --sky 264.403222 72.9627402 --catalogue examples/pfac_lens/components.csv \
+  --registration-stars examples/pfac_lens/stars.csv --half-width 14 \
+  -o outputs/lens_auto.fits
+```
+
+`--catalogue` takes a list of candidates for one `--sky` target. It uses the [component profile columns](#joint-extraction-of-nearby-sources) where present, including for a unique target match. `--sigma` overrides the target width. The default search distance is the sum of the aperture and background half-widths. Set `--catalogue-padding` to change it, or `--target-id` to identify the target. For a deep field, preselect plausible contaminants by brightness before fitting. Use `--components` for separate spectra and covariance for a fixed group.
+
+**Orders 0 and 2 are flagged only.** Registration transfers the first-order shifts to these orders approximately. Their throughput needs independent calibration before flux subtraction. In each native `SPECTRUM`, `order_mask` uses bits 1, 2 and 4 for overlaps with orders 0, 1 and 2 respectively. For example, `(order_mask & 5) != 0` selects bins with a predicted zeroth- or second-order overlap. These flags describe the input geometry and leave the rates and coadd weights unchanged.
 
 ## PFAC lens demo
+
+The [20-exposure comparison figure](examples/pfac_lens/full_stack.png) shows the Roman F184/F158/F106 direct image, the G150 field with Hβ and [O III] marked, and separate 2D and 1D spectra for images A–D. It uses additional imaging and a refined lens profile for each dither. The [four-exposure demo](examples/pfac_lens/preview.png) below illustrates registration and neighbour subtraction on a smaller download.
 
 From the installed checkout, run the script or open `jupyter lab lens.ipynb` for a walkthrough.
 
@@ -45,14 +86,20 @@ python lens.py
 
 The script downloads four G150 exposures from program 1088 (about 855 MB) into `data/` and caches the two CRDS references in `references/`. To use existing files, pass `--offline --data-dir PATH_TO_L2 --reference-dir PATH_TO_REFERENCES`. The output directory defaults to `outputs/lens/`. Use `--output-dir` to keep another run or `--overwrite` to replace the demo products.
 
-- **Stellar registration** uses [44 stellar matches](examples/pfac_lens/stars.csv) across four dithers. The 2MASS stars have Gaia DR3 positions propagated to the observing epoch. Their offsets were measured against `roman_wfi_grism_optmodel_ctx0001.yaml` on RomanCal 1.2.0 data with context `roman_0104.pmap`. The bars compare the two-dimensional leave-one-star-out RMS with and without GWCS distortion. Expect extrapolation warnings in all four exposures because the lens lies outside the stellar convex hull.
+To measure the stars yourself, set `use_gaia = True` in the notebook or run the following command. This writes the new matches to `outputs/lens-gaia/gaia_stars.csv`. For an offline run with locally staged exposures and references, substitute `--offline --gaia-catalogue field.csv` for `--gaia`.
+
+```bash
+python lens.py --gaia --output-dir outputs/lens-gaia
+```
+
+- **Stellar registration** defaults to [44 stellar matches](examples/pfac_lens/stars.csv) across four dithers. The 2MASS stars have Gaia DR3 positions propagated to the observing epoch. Their offsets were measured against `roman_wfi_grism_optmodel_ctx0001.yaml` on RomanCal 1.2.0 data with context `roman_0104.pmap`. The bars compare the two-dimensional leave-one-star-out RMS with and without GWCS distortion. The lens lies outside the stellar convex hull in all four exposures with the bundled matches. In our Gaia run, 38 distinct stars gave 71 accepted measurements and three exposures required extrapolation.
 - **Joint extraction** fits the [lens and images A–D](examples/pfac_lens/components.csv) plus sky on each detector row. Inspect `lens.png`, the five `g150_*.fits` spectra and `g150_component_covariance.fits`. In the figure, follow image B's [O III] λ5007 from 1.5207 µm on B's wavelength scale to about 1.5070 µm on the lens scale. The lens and B share pixels there, so use caution interpreting any apparent foreground line. An unmodelled trace remains near −18 pixels.
 
 ## Get the data
 
 1. **Find exposures.** Search the [MAST Roman WFI portal](https://mast.stsci.edu/search/ui/) by sky position or program. Select Level 2 products ending in `_grism_cal.asdf` or `_prism_cal.asdf` for the individual detectors that cover your target. The `_wcs.asdf` sidecars can help check coverage. For scripted discovery, MAST documents Roman queries with `astroquery.mast.MastMissions`. [Roman Archive Quick Start](https://outerspace.stsci.edu/spaces/Roman/pages/473858394/Quick+Start+Guide)
 2. **Stage the selected files.** Use the MAST download links or anonymously copy the product keys from the public S3 archive. Any equivalent local copy of a supported Level 2 file works. [Roman cloud access](https://roman-docs.stsci.edu/data-handbook/accessing-wfi-data/the-roman-archive-in-mast/cloud-access)
-3. **Get the spectroscopic references.** Use the Roman CRDS OPTMODEL for the disperser, which includes detector geometry. ABSFLUX is optional and gives a preliminary flux scale. The download helper retrieves the named commissioning releases. Pass `--optmodel` and `--absflux` to select other compatible reference files. [Roman spectroscopic reference products](https://roman-docs.ipac.caltech.edu/data-handbook/roman-wfi-data-pipelines/roman-wide-field-spectroscopy-pipelines/calibration-data-pipeline)
+3. **Get the spectroscopic references.** Use the Roman CRDS OPTMODEL for the disperser, which includes detector geometry. ABSFLUX is required for Gaia trace measurements and for flux calibration. Other count-rate extractions can omit it. The download helper retrieves the named commissioning releases. Pass `--optmodel` and `--absflux` to select other compatible reference files. [Roman spectroscopic reference products](https://roman-docs.ipac.caltech.edu/data-handbook/roman-wfi-data-pipelines/roman-wide-field-spectroscopy-pipelines/calibration-data-pipeline)
 
 Copy a product from S3 with the AWS CLI, putting the program number and filename in the URI:
 
@@ -97,7 +144,35 @@ Run either command with `--help` for aperture, masking, and display options.
 
 ## Stellar registration
 
-Use `--registration-stars stars.csv` with `--sky`, `--xy` or `--components` to fit a position-dependent correction separately in each exposure. Supply measured **observed minus predicted** X and Y offsets of reliable stars relative to the unshifted OPTMODEL. This option takes the place of `--trace-offset`. The extractor uses measured matches you provide. It does not detect or identify stars.
+Choose one of `--gaia`, `--gaia-catalogue FILE`, `--registration-stars CSV` or a manual `--trace-offset`. Each works with `--sky`, `--xy` and `--components`. Only `--gaia` queries the archive.
+
+### Measure stars from Gaia DR3
+
+```bash
+roman-wfi-extract data/r0108801001001011001_0018_wfi04_grism_cal.asdf \
+  --sky 264.403222 72.9627402 --gaia --reference-dir references \
+  --save-registration-stars outputs/stars.csv -o outputs/registered.fits
+```
+
+The extractor sends a sky cone covering each detector to ESA's Gaia archive. It propagates the catalogue positions to the exposure epoch using proper motions, then projects them through the L2 GWCS. For an offline run, replace `--gaia` with `--gaia-catalogue field.csv`. Use a [Gaia DR3 source table](https://gea.esac.esa.int/archive/documentation/GDR3/Gaia_archive/chap_datamodel/sec_dm_main_source_catalogue/ssec_dm_gaia_source.html) covering all exposures, with `source_id,ra,dec,pmra,pmdec,ref_epoch,phot_g_mean_mag,ruwe`. Coordinates are in degrees and proper motions in mas/yr. Propagation omits parallax.
+
+For each exposure the code tries up to 48 bright candidates with G < 18, RUWE < 1.4 and measured proper motions. It correlates the L2 pixels with a stellar continuum template and measures both throughput edges for G150 or the blue edge for P127. The template needs the matching ABSFLUX reference even for a count-rate extraction. Use `--calibrate-flux` to calibrate the science spectrum. The fit requires at least five consistent matches and fails explicitly if the field is too sparse. Blended spectra and truncated traces can make the automatic solution unreliable.
+
+Inspect the `REGSTARS` table in each exposure's FITS output or the optional CSV. Both include Gaia source IDs in `star`, propagated coordinates, offsets, edge diagnostics and an `accepted` flag. Reuse the CSV with `--registration-stars outputs/stars.csv` on the same exposures to skip the query and measurement. The Gaia list serves registration. Use a separate source list for [contamination modelling](#find-and-fit-contaminating-sources).
+
+Python users can pass the measured table directly to `get_trace` and `find_contaminants`. For offline use, supply a local Gaia file or Astropy table via the `catalogue` argument to `measure_gaia_stars`.
+
+```python
+from roman_wfi_grizli import get_trace, measure_gaia_stars
+
+filename = "data/r0108801001001011001_0018_wfi04_grism_cal.asdf"
+stars = measure_gaia_stars(filename, absflux="references/roman_wfi_grism_absflux_0001.asdf")
+xpix, ypix, wave = get_trace(filename, 264.403222, 72.9627402, registration_stars=stars)
+```
+
+### Supply measured offsets
+
+Use `--registration-stars stars.csv` with **observed minus predicted** X and Y offsets relative to the unshifted OPTMODEL.
 
 ```bash
 roman-wfi-extract data/FILENAME_grism_cal.asdf \
@@ -138,7 +213,7 @@ Each source has its own wavelength grid, flux calibration and output FITS. On va
 
 The `*_component_covariance.fits` file contains a `COVARIANCE` array per exposure in (DN/s)². Match `EXTVER` and use the component order in `COMP`. Its first index is the integer detector coordinate along `DISPAXIS` minus `ROW0`, including for decreasing-Y prism spectra. Rejected or absent components have NaN covariance. Do not equate array indices on different components' wavelength grids.
 
-Python users can import `fit_registration`, `Component` and `extract_components` from `roman_wfi_grizli`. The low-level solver accepts a mapping of names to components with already registered traces and returns native rates, component covariance and detector indices. The CLI handles the optional ABSFLUX conversion and FITS writing. Fits are independent by exposure. The software does not infer a catalogue, fit a shared multi-roll spectrum or model higher orders automatically.
+Python users can import `fit_registration`, `Component` and `extract_components` from `roman_wfi_grizli`. The low-level solver accepts a mapping of names to components with already registered traces and returns native rates, component covariance and detector indices. The CLI handles the optional ABSFLUX conversion and FITS writing. Fits are independent by exposure. The software requires a supplied catalogue for discovery and fits no shared multi-roll spectrum.
 
 Run the synthetic tests from the installed project root with `python -m unittest discover -s tests -v`.
 
@@ -147,8 +222,10 @@ Run the synthetic tests from the installed project root with `python -m unittest
 | Extension | Contents |
 | --- | --- |
 | `SPECTRUM` | Native wavelength centers and edges in Å, trace coordinates, rates and uncertainties in DN/s per dispersion pixel, usable profile fraction, and optional flux density in erg s⁻¹ cm⁻² Å⁻¹. |
+| `REGSTARS` | With `--gaia` or `--gaia-catalogue`, one table per exposure with propagated positions, stellar trace measurements and the `accepted` flag. |
+| `OVERLAPS` | With `--catalogue`, one table per exposure with source IDs, orders, detector rows, separations and wavelength ranges. The matching `SPECTRUM` records `NNEIGH` and `order_mask`. |
 | `SCIENCE`, `ERROR`, `CONTAMINATION`, `VALID`, `PROFILE` | Rectified cutouts in increasing wavelength order. The science cutout contains the input samples before background or contamination subtraction. |
 | `DETECTOR_X`, `DETECTOR_Y` | Original detector pixel coordinates for the cutout samples. |
 | `COMBINED` | Inverse-variance wavelength-space combination for multiple exposures. In rate mode the density is DN/s/Å. Adjacent rebinned bins can be correlated. |
 
-Use `EXTVER` to match a per-exposure `SPECTRUM` table with its 2D cutouts. The default single-target fit uses a pixel-integrated Gaussian profile and a local background. The CLI expects undispersed positions on the selected detector. Fluxes from the commissioning ABSFLUX files are provisional. Spectroscopic flat-fielding, field-wide trace modeling, and precision wavelength calibration require additional work.
+Use `EXTVER` to match a per-exposure `SPECTRUM` table with its 2D cutouts. The default single-target fit uses a pixel-integrated Gaussian profile and a local background. `OFFDET` flags a direct position outside the detector. Fluxes from the commissioning ABSFLUX files are provisional. Spectroscopic flat-fielding, field-wide trace modeling, and precision wavelength calibration require additional work.

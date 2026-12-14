@@ -10,14 +10,16 @@ import warnings
 
 from astropy import units as u
 from astropy.io import fits
-from astropy.table import Table
+from astropy.table import Table, vstack
 import numpy as np
 
 from .components import Component, extract_components
+from .contaminants import _search, _target_catalogue
 from .extraction import calibrate, combine, extract
+from .gaia import _measure_stars
 from .registration import fit_registration, read_stars
 from .products import dispersion_position_angle, open_exposure
-from .roman_trace import ABSFLUX_NAMES, REFERENCE_NAMES, AbsoluteFlux, OpticalModel
+from .roman_trace import ABSFLUX_NAMES, REFERENCE_NAMES, AbsoluteFlux, OpticalModel, _check_footprint
 
 
 RATE = "DN/s"
@@ -36,12 +38,18 @@ def output_table(columns, units, name, ver=None):
     return hdu
 
 
-def write_exposure(output, index, info, result):
+def write_exposure(output, index, info, result, overlaps=None):
     columns = {key: getattr(result, key) for key in (
         "wavelength", "wave_lo", "wave_hi", "x", "y", "rate", "rate_error", "background",
         "background_error", "n_valid", "profile_coverage", "flux", "flux_error",
         "neighbor_rate", "neighbor_rate_error", "target_neighbor_covariance",
     ) if getattr(result, key) is not None}
+    if overlaps is not None:
+        mask = np.zeros(len(result.y), dtype=np.uint8)
+        for hit in overlaps:
+            inside = (result.y >= hit["row_lo"]) & (result.y <= hit["row_hi"])
+            mask[inside] |= 1 << int(hit["order"])
+        columns["order_mask"] = mask
     hdu = output_table(columns, {
         "wavelength": u.AA, "wave_lo": u.AA, "wave_hi": u.AA,
         "x": u.pixel, "y": u.pixel, "rate": RATE, "rate_error": RATE,
@@ -51,7 +59,11 @@ def write_exposure(output, index, info, result):
         "target_neighbor_covariance": "DN2/s2",
     }, "SPECTRUM", ver=index)
     hdu.header.update(info)
+    if overlaps is not None:
+        hdu.header["ORDMASK"] = "1=order 0, 2=order 1, 4=order 2 (geometric overlap)"
     output.append(hdu)
+    if overlaps is not None:
+        output.append(fits.BinTableHDU(overlaps, name="OVERLAPS", ver=index))
     for name in ("science", "error", "contamination", "valid", "profile", "detector_x", "detector_y"):
         data = getattr(result, name)
         if data is None:
@@ -73,6 +85,10 @@ def parse_arguments(argv=None):
                           help="zero-based undispersed detector position, once per exposure in order")
     position.add_argument("--components", type=Path, metavar="CSV",
                           help="joint fit of a compact group with name,ra,dec and optional sigma or fwhm,beta")
+    parser.add_argument("--catalogue", type=Path, help="with --sky, fit overlapping first orders and flag other orders")
+    parser.add_argument("--target-id", help="exclude this catalogue ID from first-order neighbours")
+    parser.add_argument("--catalogue-padding", type=float, metavar="PIXELS",
+                        help="maximum separation for --catalogue (default: half-width + background-width)")
     parser.add_argument("--element", choices=REFERENCE_NAMES, help="element override for simulations with imaging metadata")
     parser.add_argument("--optmodel", type=Path, help="path to the optical-model YAML")
     parser.add_argument("--reference-dir", type=Path, help="directory holding CRDS reference files")
@@ -81,6 +97,12 @@ def parse_arguments(argv=None):
     registration = parser.add_mutually_exclusive_group()
     registration.add_argument("--registration-stars", type=Path, metavar="CSV",
                               help="fit GWCS distortion and an affine residual from measured stellar x,y,dx,dy")
+    registration.add_argument("--gaia", action="store_true",
+                              help="query Gaia DR3 and measure stellar traces in each L2 exposure (needs ABSFLUX)")
+    registration.add_argument("--gaia-catalogue", type=Path, metavar="FILE",
+                              help="measure stellar traces from a local Gaia DR3 table without network access")
+    parser.add_argument("--save-registration-stars", type=Path, metavar="CSV",
+                        help="save Gaia trace measurements for reuse with --registration-stars")
     parser.add_argument("--max-registration-rms", type=float, nargs=2, metavar=("X", "Y"),
                         help="reject fits exceeding these leave-one-star-out RMS values in pixels")
     registration.add_argument("--trace-offset", nargs=2, type=float, action="append", metavar=("DX", "DY"),
@@ -106,12 +128,21 @@ def parse_arguments(argv=None):
             parser.error(f"provide --{name.replace('_', '-')} once per exposure")
     if len(set(p.resolve() for p in args.exposure)) != count:
         parser.error("each exposure may appear only once")
-    if args.registration_stars:
-        if len({path.name for path in args.exposure}) != count:
-            parser.error("stellar registration requires unambiguous exposure filenames")
+    if args.catalogue and (args.sky is None or args.neighbor_profile):
+        parser.error("--catalogue requires --sky and is incompatible with --neighbor-profile")
+    if not args.catalogue and (args.target_id is not None or args.catalogue_padding is not None):
+        parser.error("--target-id and --catalogue-padding require --catalogue")
+    if args.catalogue_padding is not None and not (0 <= args.catalogue_padding < np.inf):
+        parser.error("--catalogue-padding must be finite and nonnegative")
+    automatic = args.gaia or args.gaia_catalogue is not None
+    if args.save_registration_stars and not automatic:
+        parser.error("--save-registration-stars requires --gaia or --gaia-catalogue")
+    registered = args.registration_stars is not None or automatic
+    if registered and len({path.name for path in args.exposure}) != count:
+        parser.error("stellar registration requires unambiguous exposure filenames")
     if args.max_registration_rms is not None:
-        if not args.registration_stars or not all(np.isfinite(v) and v > 0 for v in args.max_registration_rms):
-            parser.error("--max-registration-rms requires --registration-stars and two positive limits")
+        if not registered or not all(np.isfinite(v) and v > 0 for v in args.max_registration_rms):
+            parser.error("--max-registration-rms requires stellar registration and two positive limits")
     if args.components:
         if args.neighbor_profile:
             parser.error("specify neighbors in --components instead of --neighbor-profile")
@@ -120,7 +151,7 @@ def parse_arguments(argv=None):
     elif args.output.exists() and not args.overwrite:
         parser.error(f"{args.output} already exists. Use --overwrite to replace it.")
     inputs = [*args.exposure, *(args.contamination or ()), *(args.neighbor_profile or ()),
-              args.optmodel, args.absflux, args.registration_stars, args.components]
+              args.optmodel, args.absflux, args.registration_stars, args.gaia_catalogue, args.components, args.catalogue]
     if args.output.resolve() in {path.resolve() for path in inputs if path is not None}:
         parser.error("the output path must differ from the input paths")
     if args.half_width < 0 or args.background_width < 0:
@@ -139,11 +170,23 @@ def find_reference(args, name, reference_dirs=None):
     if not args.reference_dir and (crds_path := os.environ.get("CRDS_PATH")):
         cache = Path(crds_path) / "references" / "roman"
         directories[:0] = [cache / "wfi", cache]
+    if not args.reference_dir and name in REFERENCE_NAMES.values():
+        directories.append(Path(__file__).with_name("references"))
     for directory in directories:
         path = directory / name
         if path.is_file():
             return path
     raise FileNotFoundError(f"Could not find {name}. Supply its path or --reference-dir.")
+
+
+def _catalogue_profile(row):
+    profile = {}
+    for key in ("sigma", "fwhm", "beta"):
+        if key in row.colnames and not np.ma.is_masked(row[key]) and str(row[key]).strip():
+            value = float(row[key])
+            if not np.isnan(value):
+                profile[key] = value
+    return profile
 
 
 def read_components(path, default_sigma=None):
@@ -170,10 +213,12 @@ def read_components(path, default_sigma=None):
     return sources
 
 
-def _registration(args, exposure, model):
-    if not args.registration_stars:
+def _registration(args, exposure, model, stars=None):
+    if stars is None:
+        stars = args.registration_stars
+    if stars is None:
         return None
-    xy, offsets = read_stars(args.registration_stars, exposure, require_file=len(args.exposure) > 1)
+    xy, offsets = read_stars(stars, exposure, require_file=len(args.exposure) > 1)
     fit = fit_registration(model, exposure.detector, exposure.wcs, xy, offsets)
     rms = fit.loo_rms
     summary = (f"{exposure.path.name}: {len(xy)} stars, leave-one-out RMS "
@@ -232,9 +277,15 @@ def _paths(args, element, sources, reference, flux_path):
     else:
         outputs = {None: args.output}
     inputs = [*args.exposure, *(args.contamination or ()), *(args.neighbor_profile or ()),
-              reference, flux_path, args.registration_stars, args.components]
+              reference, flux_path, args.registration_stars, args.gaia_catalogue, args.components, args.catalogue]
     protected = {p.resolve() for p in inputs if p is not None}
-    for path in outputs.values():
+    planned = list(outputs.values())
+    if args.save_registration_stars:
+        csv_path = args.save_registration_stars
+        if csv_path.resolve() in {p.resolve() for p in [args.output, *planned]} or csv_path.is_dir():
+            raise ValueError(f"Stellar CSV must be separate from the extraction products: {csv_path}")
+        planned.append(csv_path)
+    for path in planned:
         if path.resolve() in protected:
             raise ValueError(f"Output would overwrite an input: {path}")
         if path.exists() and not args.overwrite:
@@ -247,7 +298,9 @@ def run(args, *, reference_dirs=None, full_paths=False):
     # Commissioning scripts also pass namespaces created before these options.
     args = argparse.Namespace(**{
         "registration_stars": None, "max_registration_rms": None, "components": None,
-        "neighbor_profile": None, **vars(args),
+        "gaia": False, "gaia_catalogue": None, "save_registration_stars": None,
+        "neighbor_profile": None, "catalogue": None, "catalogue_padding": None, "target_id": None,
+        **vars(args),
     })
 
     def filename(path):
@@ -261,7 +314,17 @@ def run(args, *, reference_dirs=None, full_paths=False):
     header = fits.Header({"TELESCOP": "ROMAN", "INSTRUME": "WFI", "NEXTEXP": len(args.exposure),
                           "DQREJECT": args.bad_bits, "APERHW": args.half_width,
                           "BGWIDTH": args.background_width, "MINCOVER": args.min_profile_coverage})
-    if args.neighbor_profile or args.components:
+    width = args.half_width + args.background_width
+    if args.catalogue:
+        catalogue = _target_catalogue(args.catalogue, *args.sky, target_id=args.target_id)
+        targets = catalogue[catalogue["is_target"]]
+        if args.sigma is None and len(targets) == 1:
+            sources[None] = (args.sky, _catalogue_profile(targets[0]))
+        padding = width if args.catalogue_padding is None else args.catalogue_padding
+        header.update(CATFILE=filename(args.catalogue), CATPAD=padding, FITPAD=width)
+        if args.target_id is not None:
+            header["TARGID"] = args.target_id
+    if args.neighbor_profile or args.components or args.catalogue:
         header["NBRFIT"] = True
     if args.components:
         header["COMPTABL"] = filename(args.components)
@@ -269,8 +332,16 @@ def run(args, *, reference_dirs=None, full_paths=False):
         header["FITPAD"] = args.half_width + args.background_width
     if args.registration_stars:
         header["REGFILE"] = filename(args.registration_stars)
+    automatic = args.gaia or args.gaia_catalogue is not None
+    if automatic:
+        header["REGCAT"] = "Gaia DR3"
+        if args.gaia_catalogue:
+            header["GAIAFILE"] = filename(args.gaia_catalogue)
+        if args.save_registration_stars:
+            header["REGFILE"] = filename(args.save_registration_stars)
 
-    model = absflux = flux_path = None
+    measured = []
+    model = absflux = response = flux_path = None
     covariance = fits.HDUList([fits.PrimaryHDU()])
     for i, path in enumerate(args.exposure):
         with open_exposure(path, element=args.element) as exposure:
@@ -282,12 +353,16 @@ def run(args, *, reference_dirs=None, full_paths=False):
                 if model.disperser.upper() != expected:
                     raise ValueError(f"The optical model is for {model.disperser}, exposure is {element}.")
                 header.update(DISPERSE=element, OPTMODEL=filename(reference))
-                if args.absflux or args.calibrate_flux:
+                if args.absflux or args.calibrate_flux or automatic:
                     flux_path = args.absflux or find_reference(args, ABSFLUX_NAMES[element], reference_dirs)
-                    absflux = AbsoluteFlux(flux_path)
-                    if absflux.disperser != expected:
-                        raise ValueError(f"The ABSFLUX reference is for {absflux.disperser}, exposure is {element}.")
-                    header["ABSFLUX"] = filename(flux_path)
+                    response = AbsoluteFlux(flux_path)
+                    if response.disperser != expected:
+                        raise ValueError(f"The ABSFLUX reference is for {response.disperser}, exposure is {element}.")
+                    if automatic:
+                        header["REGRESP"] = filename(flux_path)
+                    if args.absflux or args.calibrate_flux:
+                        absflux = response
+                        header["ABSFLUX"] = filename(flux_path)
                 paths = _paths(args, element, sources, reference, flux_path)
                 outputs = {}
                 for name, (sky, profile) in sources.items():
@@ -304,15 +379,22 @@ def run(args, *, reference_dirs=None, full_paths=False):
             elif exposure.element != element:
                 raise ValueError("Combine exposures of one disperser per extraction.")
 
-            fit = _registration(args, exposure, model)
+            stars = None
+            if automatic:
+                stars = _measure_stars(exposure, model, response, args.gaia_catalogue)
+                measured.append(stars)
+            fit = _registration(args, exposure, model, stars)
             offset = args.trace_offset[i] if args.trace_offset else (0., 0.)
             traces, metadata = {}, {}
             for name, (sky, profile) in sources.items():
-                xy = exposure.detector_position(sky) if sky is not None else exposure.check_position(args.xy[i])
+                xy = (exposure.detector_position(sky, allow_off_detector=True) if sky is not None
+                      else exposure.check_position(args.xy[i], allow_off_detector=True))
                 trace, info = _source_trace(exposure, model, xy, offset, fit)
+                _check_footprint(exposure, *xy, trace)
+                info["OFFDET"] = not exposure.on_detector(*xy)
                 traces[name] = Component(trace, **profile)
                 metadata[name] = info
-                if args.components:
+                if args.components or args.catalogue:
                     if traces[name].fwhm is not None:
                         info.update(MOFFWHM=traces[name].fwhm, MOFBETA=traces[name].beta)
                     else:
@@ -324,13 +406,25 @@ def run(args, *, reference_dirs=None, full_paths=False):
                               f"for {', '.join(outside)}.")
             common = dict(dq=exposure.dq, bad_bits=args.bad_bits, min_profile_coverage=args.min_profile_coverage,
                           contamination=fits.getdata(args.contamination[i]) if args.contamination else None)
-            if args.components:
-                width = args.half_width + args.background_width
+            overlaps = None
+            if args.catalogue:
+                overlaps, neighbours = _search(
+                    exposure, model, traces[None].trace, catalogue, padding=padding,
+                    fit=fit, offset=offset, collect_traces=True)
+                for idx, neighbour in neighbours.items():
+                    traces[idx] = Component(neighbour, **_catalogue_profile(catalogue[idx]))
+                metadata[None]["NNEIGH"] = len(neighbours)
+                print(f"{path.name}: fitting {len(neighbours)} first-order neighbours, "
+                      f"{len(overlaps)} overlap intervals across all orders")
+            if args.components or args.catalogue:
                 joint = extract_components(exposure.science, exposure.error, traces, padding=width,
                                            cutout_half_width=width, fit_background=args.background_width > 0,
                                            **common)
-                covariance.append(covariance_hdu(joint, i+1, filename(exposure.path)))
-                spectra = joint.spectra
+                if args.components:
+                    covariance.append(covariance_hdu(joint, i+1, filename(exposure.path)))
+                    spectra = joint.spectra
+                else:
+                    spectra = {None: joint.spectra[None]}
             else:
                 neighbor = fits.getdata(args.neighbor_profile[i]) if args.neighbor_profile else None
                 spectra = {None: extract(exposure.science, exposure.error, traces[None].trace,
@@ -354,7 +448,9 @@ def run(args, *, reference_dirs=None, full_paths=False):
                     info["CONTFILE"] = filename(args.contamination[i])
                 if args.neighbor_profile:
                     info["NBRPROF"] = filename(args.neighbor_profile[i])
-                write_exposure(outputs[name], i + 1, info, result)
+                write_exposure(outputs[name], i + 1, info, result, overlaps=overlaps)
+                if stars is not None:
+                    outputs[name].append(fits.BinTableHDU(stars, name="REGSTARS", ver=i+1))
                 results[name].append(result)
 
     for name in sources:
@@ -362,6 +458,10 @@ def run(args, *, reference_dirs=None, full_paths=False):
     if args.components:
         args.output.mkdir(parents=True, exist_ok=True)
         outputs["component_covariance"] = covariance
+    if args.save_registration_stars:
+        args.save_registration_stars.parent.mkdir(parents=True, exist_ok=True)
+        vstack(measured).write(args.save_registration_stars, format="ascii.csv", overwrite=args.overwrite)
+        print(args.save_registration_stars)
     for name, output in outputs.items():
         output.writeto(paths[name], overwrite=args.overwrite, checksum=True)
         print(paths[name])

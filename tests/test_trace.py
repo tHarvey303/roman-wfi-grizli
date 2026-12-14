@@ -8,7 +8,9 @@ from unittest.mock import patch
 
 import numpy as np
 
-from roman_wfi_grizli import get_trace
+from roman_wfi_grizli import find_contaminants, get_trace
+from roman_wfi_grizli.contaminants import _intervals
+from roman_wfi_grizli.roman_trace import _bundled_model
 
 
 class WCS:
@@ -51,3 +53,77 @@ class TraceTests(unittest.TestCase):
             x, y, wave = get_trace("a_cal.asdf", 100, 20, wavelength=[15000],
                                    registration_stars=stars)
             np.testing.assert_allclose([x, y, wave], [[926.53248642], [1893.62150521], [15000]])
+
+    def test_orders_and_batched_coordinates(self):
+        for mode, orders in [("G150", (0, 1, 2)), ("P127", (1,))]:
+            model = _bundled_model(mode)
+            self.assertEqual(model.orders, orders)
+            for order in orders:
+                xy = np.array([[0., 0.], [1333.1, 2999.9], [4087., 4087.]])
+                batch = model.trace(4, *xy.T, order=order)
+                for i, point in enumerate(xy):
+                    one = model.trace(4, *point, order=order)
+                    np.testing.assert_allclose(batch.x[i], one.x, atol=1e-10, rtol=0)
+                    np.testing.assert_allclose(batch.y[i], one.y, atol=1e-10, rtol=0)
+        with exposure("GRISM", "WFI04"):
+            for order in (0, 2):
+                x, y, w = get_trace("a.asdf", 100, 20, order=order, wavelength=[13500])
+                t = _bundled_model("G150").trace(4, 1000, 2000, order=order, wavelength=w)
+                np.testing.assert_equal([x, y], [t.x, t.y])
+            with self.assertRaisesRegex(ValueError, "coefficients"):
+                get_trace("a.asdf", 100, 20, order=-1)
+
+    def test_partial_coverage(self):
+        with exposure("GRISM", "WFI04"):
+            with self.assertWarnsRegex(UserWarning, "outside"):
+                x, y, w = get_trace("a.asdf", 100, 44, clip=True)
+            self.assertGreater(len(w), 1)
+            self.assertLess(w[-1], 13000)
+            self.assertTrue(np.all((y >= -.5) & (y < 4087.5)))
+            with self.assertRaisesRegex(ValueError, "outside"):
+                get_trace("a.asdf", 100, 44, allow_off_detector=False)
+            with self.assertRaisesRegex(ValueError, "Nonfinite"):
+                get_trace("a.asdf", np.nan, 44)
+
+    def test_catalogue_orders_and_target_exclusion(self):
+        # The 13500 Å positions of these three orders intersect the
+        # target at 15207 Å. One direct position is above the detector.
+        cat = dict(ID=["target", "zero", "one", "two", "far"],
+                   RA=[100, 98.63533814, 99.86858426, 101.19076476, 80],
+                   DEC=[39, 52.35715636, 40.5568879, 28.7421525, 39])
+        with exposure("GRISM", "WFI04"):
+            hits = find_contaminants("a.asdf", 100, 39, cat, padding=2)
+            self.assertEqual(set(hits["id"]), {"zero", "one", "two", "target"})
+            # A different order of the target itself is a genuine overlap.
+            self.assertEqual(list(hits[hits["id"] == "target"]["order"]), [2])
+            for order, name in enumerate(("zero", "one", "two")):
+                hit = hits[hits["id"] == name][0]
+                self.assertEqual(hit["order"], order)
+                self.assertEqual(hit["off_detector"], order == 0)
+                self.assertLess(hit["min_sep_px"], .1)
+                self.assertTrue(hit["wave_lo"] < 15207 < hit["wave_hi"])
+                self.assertTrue(hit["source_wave_lo"] < 13500 < hit["source_wave_hi"])
+            only = find_contaminants("a.asdf", 100, 39, cat, orders=[1], padding=2)
+            self.assertEqual(list(only["id"]), ["one"])
+            self.assertFalse(len(find_contaminants("a.asdf", 100, 39, cat,
+                                                   orders=[1], padding=2, target_id="one")))
+            with self.assertRaisesRegex(ValueError, "padding"):
+                find_contaminants("a.asdf", 100, 39, cat, padding=-1)
+
+    def test_prism_rows(self):
+        cat = [{"name": "B", "ra": 100.02615347, "dec": 19.80070176}]
+        with exposure("PRISM", "WFI08"):
+            hit = find_contaminants("a.asdf", 100, 20, cat)[0]
+            self.assertEqual(hit["order"], 1)
+            self.assertLess(hit["row_lo"], hit["row_hi"])
+            self.assertTrue(hit["wave_lo"] < 15207 < hit["wave_hi"])
+            self.assertTrue(hit["source_wave_lo"] < 13500 < hit["source_wave_hi"])
+            with self.assertRaisesRegex(ValueError, "P127"):
+                find_contaminants("a.asdf", 100, 20, cat, orders=[2])
+
+    def test_separate_intervals(self):
+        rows = np.arange(6)
+        target = (rows, np.ones(6), 10+rows, 11+rows)
+        source = (rows, np.array([3, 1, 2, 5, 5, 1]), 20+rows, 21+rows)
+        self.assertEqual(list(_intervals(target, source, 1)),
+                         [(1, 2, 0, 11, 13, 21, 23), (5, 5, 0, 15, 16, 25, 26)])

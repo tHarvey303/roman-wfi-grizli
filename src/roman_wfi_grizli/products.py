@@ -63,6 +63,7 @@ class Exposure:
     roll: float | None
     context: str | None
     obstime: object | None = None
+    observation_id: str | None = None
 
     def detector_position(self, sky, *, allow_off_detector=False):
         """Project one ICRS coordinate onto this exposure's undispersed frame."""
@@ -122,4 +123,5 @@ def open_exposure(path, *, element=None, lazy=False):
             path, selected, detector, *planes, meta.get("wcs"), roll,
             meta.get("ref_file", {}).get("crds", {}).get("context"),
             timing.get("mid_time", timing.get("start_time")),
+            meta.get("observation", {}).get("observation_id"),
         )

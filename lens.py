@@ -29,11 +29,18 @@ OIII = (1.5062, 1.5207)  # Approximate [O III] doublet positions in the lensed i
 
 
 def extract_lens(data, references, output, *, offline=False, overwrite=False,
-                 gaia=False, gaia_catalogue=None):
-    """Use one full-band exposure per dither, each with its own stellar matches."""
+                 gaia=False, gaia_catalogue=None, field=False):
+    """Use one full-band exposure per dither with local or simultaneous stellar matches."""
+    if field and (gaia or gaia_catalogue is not None):
+        raise ValueError("Choose field registration or local Gaia measurements.")
     if gaia and (offline or gaia_catalogue is not None):
         raise ValueError("Online Gaia lookup conflicts with offline mode or a local Gaia catalogue.")
-    if gaia or gaia_catalogue is not None:
+    if field:
+        registration = []
+        for name in EXPOSURES:
+            solution = CATALOGS / "field" / (name.split("_")[1] + ".ecsv")
+            registration += ["--field-registration", str(solution)]
+    elif gaia or gaia_catalogue is not None:
         registration = ["--gaia"] if gaia else ["--gaia-catalogue", str(gaia_catalogue)]
         registration += ["--save-registration-stars", str(output / "gaia_stars.csv")]
     else:
@@ -129,17 +136,22 @@ def make_figure(output):
             warnings.warn("The L2 context differs from the stellar measurements. Check the WCS "
                           "and remeasure offsets if it changed.")
 
-        # The radial leave-one-star-out RMS combines X and Y in quadrature.
-        for key, shift, label, color in [("PLAN", -.18, "Plane only", "#abbccd"),
-                                          ("REG", .18, "GWCS + plane", teal)]:
-            rms = [np.hypot(h[key + "RMSX"], h[key + "RMSY"]) for h in headers]
-            group = bars.bar(np.arange(len(headers)) + shift, rms, .35, label=label, color=color)
+        field = headers[0]["REGMETH"] == "FIELD"
+        if field:
+            series = [("X", [h["REGSHX"] for h in headers]), ("Y", [h["REGSHY"] for h in headers])]
+            bars.axhline(0, color=ink, lw=.7)
+        else:
+            series = [(label, [np.hypot(h[key + "RMSX"], h[key + "RMSY"]) for h in headers])
+                      for key, label in [("PLAN", "Plane only"), ("REG", "GWCS + plane")]]
+        for (label, values), shift, color in zip(series, [-.18, .18], ["#abbccd", teal]):
+            group = bars.bar(np.arange(len(headers)) + shift, values, .35, label=label, color=color)
             bars.bar_label(group, fmt="%.2f", padding=2, fontsize=9, color=ink)
         bars.margins(y=.16)
         bars.set_xticks(range(len(headers)), [f"{h['EXPOSURE'].split('_')[1]}\n{h['REGNSTAR']} stars"
                                               for h in headers])
-        bars.set_ylabel("Held-out RMS (pixels)")
-        bars.set_title("Stellar registration", loc="left", color=ink, weight="bold")
+        bars.set_ylabel("Shift (pixels)" if field else "Held-out RMS (pixels)")
+        bars.set_title("Shift from four other detectors" if field else "Stellar registration",
+                       loc="left", color=ink, weight="bold")
         bars.legend(loc="lower right", bbox_to_anchor=(1.03, .99), ncol=2, frameon=False, fontsize=9)
         bars.spines[["top", "right"]].set_visible(False)
 
@@ -206,6 +218,7 @@ def main():
     parser.add_argument("--output-dir", type=Path, default=Path("outputs/lens"))
     parser.add_argument("--offline", action="store_true", help="use only existing inputs")
     stars = parser.add_mutually_exclusive_group()
+    stars.add_argument("--field", action="store_true", help="use saved pointing fits from four other detectors")
     stars.add_argument("--gaia", action="store_true", help="query Gaia DR3 and measure new stellar offsets")
     stars.add_argument("--gaia-catalogue", type=Path, help="measure offsets from local Gaia DR3 sources")
     parser.add_argument("--overwrite", action="store_true", help="replace previous demo products")
@@ -216,7 +229,7 @@ def main():
     try:
         extract_lens(args.data_dir, args.reference_dir, args.output_dir,
                      offline=args.offline, overwrite=args.overwrite,
-                     gaia=args.gaia, gaia_catalogue=args.gaia_catalogue)
+                     gaia=args.gaia, gaia_catalogue=args.gaia_catalogue, field=args.field)
     except (OSError, ValueError) as error:
         parser.exit(1, f"{error}\n")
     make_figure(args.output_dir).savefig(figure, dpi=140)

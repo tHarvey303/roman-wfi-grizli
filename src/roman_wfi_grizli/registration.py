@@ -139,7 +139,7 @@ def fit_registration(model, detector, wcs, xy, offsets, *, robust=False):
                         ConvexHull(xy).equations)
 
 
-def read_stars(path, exposure, *, require_file=False):
+def read_stars(path, exposure, *, require_file=False, allow_empty=False):
     """Read accepted stars from a measured Astropy table or an EDF-N/PFAC style CSV."""
     positions, offsets, ids = [], [], set()
     table = isinstance(path, Table)
@@ -181,6 +181,6 @@ def read_stars(path, exposure, *, require_file=False):
                 offsets.append((float(row["dx"]), dy))
             except (KeyError, TypeError, ValueError) as exc:
                 raise ValueError(f"{path}:{line}: expected numeric x,y,dx,dy for each star.") from exc
-    if not positions:
+    if not positions and not allow_empty:
         raise ValueError(f"No accepted stars for {exposure.path.name} in {path}.")
-    return np.array(positions), np.array(offsets)
+    return np.array(positions).reshape(-1, 2), np.array(offsets).reshape(-1, 2)

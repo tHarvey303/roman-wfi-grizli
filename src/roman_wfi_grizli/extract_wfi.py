@@ -16,6 +16,7 @@ import numpy as np
 from .components import Component, extract_components
 from .contaminants import _search, _target_catalogue
 from .extraction import calibrate, combine, extract
+from .field import _DetectorMap, _bind
 from .gaia import _measure_stars
 from .registration import fit_registration, read_stars
 from .products import dispersion_position_angle, open_exposure
@@ -97,6 +98,8 @@ def parse_arguments(argv=None):
     registration = parser.add_mutually_exclusive_group()
     registration.add_argument("--registration-stars", type=Path, metavar="CSV",
                               help="fit GWCS distortion and an affine residual from measured stellar x,y,dx,dy")
+    registration.add_argument("--field-registration", type=Path, action="append", metavar="ECSV",
+                              help="saved register_field solution or 'static' for the map alone, once per exposure")
     registration.add_argument("--gaia", action="store_true",
                               help="query Gaia DR3 and measure stellar traces in each L2 exposure (needs ABSFLUX)")
     registration.add_argument("--gaia-catalogue", type=Path, metavar="FILE",
@@ -122,7 +125,7 @@ def parse_arguments(argv=None):
     parser.add_argument("--overwrite", action="store_true", help="replace an existing output file")
     args = parser.parse_args(argv)
     count = len(args.exposure)
-    for name in ("xy", "contamination", "trace_offset", "neighbor_profile"):
+    for name in ("xy", "contamination", "trace_offset", "neighbor_profile", "field_registration"):
         values = getattr(args, name)
         if values is not None and len(values) != count:
             parser.error(f"provide --{name.replace('_', '-')} once per exposure")
@@ -137,10 +140,12 @@ def parse_arguments(argv=None):
     automatic = args.gaia or args.gaia_catalogue is not None
     if args.save_registration_stars and not automatic:
         parser.error("--save-registration-stars requires --gaia or --gaia-catalogue")
-    registered = args.registration_stars is not None or automatic
+    registered = args.registration_stars is not None or automatic or bool(args.field_registration)
     if registered and len({path.name for path in args.exposure}) != count:
         parser.error("stellar registration requires unambiguous exposure filenames")
     if args.max_registration_rms is not None:
+        if Path("static") in (args.field_registration or ()):
+            parser.error("--max-registration-rms needs measured stars, unavailable for the static map alone")
         if not registered or not all(np.isfinite(v) and v > 0 for v in args.max_registration_rms):
             parser.error("--max-registration-rms requires stellar registration and two positive limits")
     if args.components:
@@ -150,7 +155,8 @@ def parse_arguments(argv=None):
             parser.error("--components requires an output directory")
     elif args.output.exists() and not args.overwrite:
         parser.error(f"{args.output} already exists. Use --overwrite to replace it.")
-    inputs = [*args.exposure, *(args.contamination or ()), *(args.neighbor_profile or ()),
+    inputs = [*args.exposure, *(args.field_registration or ()),
+              *(args.contamination or ()), *(args.neighbor_profile or ()),
               args.optmodel, args.absflux, args.registration_stars, args.gaia_catalogue, args.components, args.catalogue]
     if args.output.resolve() in {path.resolve() for path in inputs if path is not None}:
         parser.error("the output path must differ from the input paths")
@@ -213,7 +219,16 @@ def read_components(path, default_sigma=None):
     return sources
 
 
-def _registration(args, exposure, model, stars=None):
+def _registration(args, exposure, model, stars=None, index=0):
+    if args.field_registration:
+        mapping = _bind(exposure, model, args.field_registration[index])
+        fit = mapping.field
+        if fit is not None:
+            print(f"{exposure.path.name}: field shift {fit.shift.round(2)} pixels from "
+                  f"{fit.nstars} stars on {len(fit.detectors)} detectors")
+            if args.max_registration_rms and np.any(fit.loo_rms > args.max_registration_rms):
+                raise ValueError(f"Field RMS {fit.loo_rms} exceeds --max-registration-rms.")
+        return mapping
     if stars is None:
         stars = args.registration_stars
     if stars is None:
@@ -237,10 +252,13 @@ def _source_trace(exposure, model, xy, offset, registration):
     if registration is not None:
         offset = registration.offset(x, y)
         outside = registration.extrapolated(x, y)
-        info.update(REGMETH="GWCS", REGNSTAR=len(registration.xy), REGEXTR=outside,
-                    REGNEAR=registration.nearest(x, y),
-                    REGRMSX=registration.loo_rms[0], REGRMSY=registration.loo_rms[1],
-                    PLANRMSX=registration.plane_rms[0], PLANRMSY=registration.plane_rms[1])
+        info.update(REGEXTR=outside)
+        if isinstance(registration, _DetectorMap):
+            info.update(registration.metadata())
+        else:
+            info.update(REGMETH="GWCS", REGNSTAR=len(registration.xy), REGNEAR=registration.nearest(x, y),
+                        REGRMSX=registration.loo_rms[0], REGRMSY=registration.loo_rms[1],
+                        PLANRMSX=registration.plane_rms[0], PLANRMSY=registration.plane_rms[1])
     dx, dy = offset
     if not np.all(np.isfinite([dx, dy])):
         raise ValueError("Trace offsets must be finite.")
@@ -276,7 +294,8 @@ def _paths(args, element, sources, reference, flux_path):
                    for key in [*sources, "component_covariance"]}
     else:
         outputs = {None: args.output}
-    inputs = [*args.exposure, *(args.contamination or ()), *(args.neighbor_profile or ()),
+    inputs = [*args.exposure, *(args.field_registration or ()),
+              *(args.contamination or ()), *(args.neighbor_profile or ()),
               reference, flux_path, args.registration_stars, args.gaia_catalogue, args.components, args.catalogue]
     protected = {p.resolve() for p in inputs if p is not None}
     planned = list(outputs.values())
@@ -297,7 +316,7 @@ def run(args, *, reference_dirs=None, full_paths=False):
     """Extract all exposures, using a common disperser and one registration per frame."""
     # Commissioning scripts also pass namespaces created before these options.
     args = argparse.Namespace(**{
-        "registration_stars": None, "max_registration_rms": None, "components": None,
+        "registration_stars": None, "field_registration": None, "max_registration_rms": None, "components": None,
         "gaia": False, "gaia_catalogue": None, "save_registration_stars": None,
         "neighbor_profile": None, "catalogue": None, "catalogue_padding": None, "target_id": None,
         **vars(args),
@@ -383,13 +402,15 @@ def run(args, *, reference_dirs=None, full_paths=False):
             if automatic:
                 stars = _measure_stars(exposure, model, response, args.gaia_catalogue)
                 measured.append(stars)
-            fit = _registration(args, exposure, model, stars)
+            fit = _registration(args, exposure, model, stars, i)
             offset = args.trace_offset[i] if args.trace_offset else (0., 0.)
             traces, metadata = {}, {}
             for name, (sky, profile) in sources.items():
                 xy = (exposure.detector_position(sky, allow_off_detector=True) if sky is not None
                       else exposure.check_position(args.xy[i], allow_off_detector=True))
                 trace, info = _source_trace(exposure, model, xy, offset, fit)
+                if args.field_registration:
+                    info["REGFILE"] = filename(args.field_registration[i])
                 _check_footprint(exposure, *xy, trace)
                 info["OFFDET"] = not exposure.on_detector(*xy)
                 traces[name] = Component(trace, **profile)
@@ -402,7 +423,8 @@ def run(args, *, reference_dirs=None, full_paths=False):
 
             outside = [name or "target" for name, info in metadata.items() if info.get("REGEXTR")]
             if outside:
-                warnings.warn(f"{exposure.path.name}: extrapolating registration outside the stellar hull "
+                hull = "map training" if args.field_registration else "stellar"
+                warnings.warn(f"{exposure.path.name}: extrapolating registration outside the {hull} hull "
                               f"for {', '.join(outside)}.")
             common = dict(dq=exposure.dq, bad_bits=args.bad_bits, min_profile_coverage=args.min_profile_coverage,
                           contamination=fits.getdata(args.contamination[i]) if args.contamination else None)

@@ -185,6 +185,54 @@ roman-wfi-extract data/FILENAME_grism_cal.asdf \
 - The fit evaluates the detector-to-V2/V3 distortion in the central pixel basis, measures its change in the dispersed position at the OPTMODEL reference wavelength, then fits an affine plane to the remaining offsets. This yields a local translation of the original curved trace. It does not calibrate dispersion as a function of wavelength.
 - Inspect `REGRMSX/Y` (leave-one-star-out RMS in pixels), `PLANRMSX/Y` (plane alone), `REGNSTAR`, `REGNEAR` (nearest star in pixels) and `REGEXTR` (outside the stellar convex hull) in each `SPECTRUM`. Set `--max-registration-rms X Y` to reject a run if either RMS exceeds your limit. A small RMS on stars can still hide a local offset. Check independent lines and repeats before interpreting a coadd.
 
+## Register a field using other detectors
+
+The optional field fit works even when the science detector has no usable stars. It uses a separate empirical map for each of the 18 SCAs in G150 and P127, then estimates a common pointing shift from simultaneous stellar spectra. The maps apply to the bundled `ctx0001` models and `roman_0104.pmap` L2 processing. They leave the input ASDF and its WCS unchanged.
+
+Try the [lens demo](lens.py) with saved Gaia measurements on WFI02, WFI07, WFI10 and WFI12. The lens itself is on WFI01 or WFI04. The four science downloads are the same as for the original demo. The bars now show the additional exposure shift after applying the maps.
+
+```bash
+python lens.py --field --output-dir outputs/lens-field
+```
+
+In [quasar.ipynb](quasar.ipynb), set `use_field = True` to try the same four anchor detectors. Both extraction modes and the Gaia comparison use the same ICRS centroid for DESI 39633441204994256, **RA 268.57510476°, Dec +64.84913012°**, measured in six Roman direct images.
+
+### Fit a new exposure
+
+Stage one or more `_cal.asdf` files from the **same exposure** as your science file. Use only one file per detector. For example, take the following four from program 1088 and use the matching ABSFLUX in the references directory.
+
+```python
+from pathlib import Path
+from roman_wfi_grizli import get_trace, register_field
+
+def detector_file(number):
+    return Path(f"data/r0108801001001011001_0018_wfi{number:02d}_grism_cal.asdf")
+
+solution = register_field(
+    [detector_file(n) for n in (2, 7, 10, 12)],
+    absflux="references/roman_wfi_grism_absflux_0001.asdf",
+    catalogue="gaia_dr3.csv",
+)
+print(solution.shift, solution.loo_rms, solution.nstars, solution.detectors)
+solution.write("0018.ecsv")
+x, y, wave = get_trace(detector_file(4), 264.403222, 72.9627402,
+                       field_registration=solution)
+```
+
+Supply a local [Gaia table](#measure-stars-from-gaia-dr3) covering the anchor detectors, or omit `catalogue` to query Gaia DR3 for each. To reuse measured offsets without Gaia, call `register_field(files, stars="matches.csv")` with the [measured offsets format](#supply-measured-offsets) and a `file` column. A translation needs at least three consistent matches across the supplied files. The optional `rotation=True` fit needs six inliers on at least two detectors. Inspect `solution.stars` for rejected stars and residuals.
+
+Pass the solution or saved ECSV to `get_trace` and `find_contaminants` via `field_registration`. The extractor accepts one ECSV per science exposure, in order. With the demo files, the saved fits also work offline.
+
+```bash
+roman-wfi-extract data/r0108801001001011001_0018_wfi04_grism_cal.asdf \
+  --sky 264.403222 72.9627402 --field-registration examples/pfac_lens/field/0018.ecsv \
+  --catalogue examples/pfac_lens/components.csv --half-width 14 -o lens_field.fits
+```
+
+The code checks the observation ID, disperser and map version on replay. The static map alone is available for inspection with `field_registration="static"` or `--field-registration static`. Pointing errors of many pixels can remain in that mode. Choose one registration method per run.
+
+Each `SPECTRUM` records the total `TRACE_DX/DY`, method `REGMETH`, map fingerprint `REGMAP` and extrapolation flag `REGEXTR` for the map's training hull. Field solutions also record the anchor detectors `REGSCA`, star count `REGNSTAR`, shared shift `REGSHX/Y`, rotation `REGROT` in radians and leave-one-star-out `REGRMSX/Y`. These RMS values describe the pointing fit. Check the [independent detector tests and limitations](calibration/README.md) before interpreting wavelengths.
+
 ## Joint extraction of nearby sources
 
 Use one compact group of sources whose dispersed images overlap. For example, a `sources.csv` file can contain a Moffat profile for the lens and Gaussian profiles for its neighbours.

@@ -143,7 +143,7 @@ def _target_catalogue(catalogue, ra, dec, target_id=None):
 
 
 def find_contaminants(filename, ra, dec, catalogue, *, orders=None, padding=10,
-                      registration_stars=None, target_id=None):
+                      registration_stars=None, field_registration=None, target_id=None):
     """Return one Astropy table row per contiguous overlap with a first-order trace.
 
     The catalogue accepts a table or CSV with ra, dec in degrees and optional
@@ -157,6 +157,7 @@ def find_contaminants(filename, ra, dec, catalogue, *, orders=None, padding=10,
     table = _target_catalogue(catalogue, ra, dec, target_id)
     with open_exposure(filename, lazy=True) as exp:
         model = _bundled_model(exp.element)
-        target, fit = _target_trace(exp, model, ra, dec, registration_stars)
+        target, fit = _target_trace(exp, model, ra, dec, registration_stars,
+                                    field_registration=field_registration)
         matches, _ = _search(exp, model, target, table, orders=orders, padding=padding, fit=fit)
         return matches

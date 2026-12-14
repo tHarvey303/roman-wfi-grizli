@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from functools import cache
+from hashlib import sha256
 from importlib.resources import as_file, files
 from pathlib import Path
 import warnings
@@ -53,8 +54,9 @@ class OpticalModel:
 
     def __init__(self, path):
         self.path = Path(path)
-        with self.path.open(encoding="utf-8") as handle:
-            document = yaml.safe_load(handle)
+        raw = self.path.read_bytes()
+        self.sha256 = sha256(raw).hexdigest()
+        document = yaml.safe_load(raw)
 
         self._legacy = "roman" not in document
         reference = document if self._legacy else document["roman"]
@@ -113,6 +115,11 @@ class OpticalModel:
         """Batch the first-order reference positions needed for stellar registration."""
         t = self.trace(detector, *xy.T, wavelength=[self.reference_wavelength])
         return np.column_stack((t.x[:, 0], t.y[:, 0]))
+
+    def field_pixels(self, detector, focal):
+        """Convert field angles in arcsec to ideal, undistorted SCA pixels."""
+        centre = self._sca_centers[_detector_number(detector)]
+        return self._center + (focal / self._pixel_scale - centre * self._plate_scale) * [self._x_sign, 1.]
 
     def trace(
         self, detector, x, y, *, order=1, wavelength=None, output_detector=None
@@ -205,16 +212,24 @@ def _check_footprint(exp, x, y, trace):
                   stacklevel=3)
 
 
-def _target_trace(exp, model, ra, dec, stars, *, order=1, wavelength=None, allow_off_detector=True):
+def _target_trace(exp, model, ra, dec, stars, *, order=1, wavelength=None, allow_off_detector=True,
+                  field_registration=None):
     """Predict a target and retain its stellar fit to register the rest of the field."""
     x, y = exp.detector_position((ra, dec), allow_off_detector=allow_off_detector)
     fit = None
     dx = dy = 0.
-    if stars is not None:
+    if field_registration is not None:
+        from .field import _bind
+        if stars is not None:
+            raise ValueError("Choose either registration_stars or field_registration.")
+        fit = _bind(exp, model, field_registration)
+    elif stars is not None:
         fit = fit_registration(model, exp.detector, exp.wcs, *read_stars(stars, exp))
+    if fit is not None:
         dx, dy = fit.offset(x, y)
         if fit.extrapolated(x, y):
-            warnings.warn("Extrapolating registration outside the stellar hull.", stacklevel=3)
+            hull = "map training" if field_registration is not None else "stellar"
+            warnings.warn(f"Extrapolating registration outside the {hull} hull.", stacklevel=3)
 
     def predict(wave):
         t = model.trace(exp.detector, x, y, order=order, wavelength=wave)
@@ -228,20 +243,22 @@ def _target_trace(exp, model, ra, dec, stars, *, order=1, wavelength=None, allow
 
 
 def get_trace(filename, ra, dec, *, order=1, wavelength=None, registration_stars=None,
-              clip=False, allow_off_detector=True):
+              field_registration=None, clip=False, allow_off_detector=True):
     """Return (xpix, ypix, wavelength) arrays for G150 (0, 1, 2) or P127 (1).
 
     Give ICRS degrees and optionally wavelengths in Å. Pixels are zero-based
     on the input detector. Set clip=True for on-detector samples only.
     An off-detector direct position requires an intersecting trace. The
-    stellar match CSV or measure_gaia_stars table supplies first-order shifts,
+    stellar match CSV, measure_gaia_stars table or a register_field solution
+    (field_registration) supplies first-order shifts,
     approximate for other orders.
     """
     from .products import open_exposure
 
     with open_exposure(filename, lazy=True) as exp:
         trace, _ = _target_trace(exp, _bundled_model(exp.element), ra, dec, registration_stars,
-                                 order=order, wavelength=wavelength, allow_off_detector=allow_off_detector)
+                                 order=order, wavelength=wavelength, allow_off_detector=allow_off_detector,
+                                 field_registration=field_registration)
         keep = exp.on_detector(trace.x, trace.y) if clip else slice(None)
         return trace.x[keep], trace.y[keep], trace.wavelength[keep]
 

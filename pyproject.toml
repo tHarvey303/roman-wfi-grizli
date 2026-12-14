@@ -28,3 +28,6 @@ roman-wfi-quicklook = "roman_wfi_grizli.quicklook:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+roman_wfi_grizli = ["references/*.yaml"]

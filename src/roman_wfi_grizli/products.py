@@ -79,8 +79,8 @@ class Exposure:
 
 
 @contextmanager
-def open_exposure(path, *, element=None):
-    """Keep the ASDF file live while the caller works with its detector planes."""
+def open_exposure(path, *, element=None, lazy=False):
+    """Keep the ASDF open, optionally leaving detector arrays lazy for WCS queries."""
     path = Path(path).resolve()
     with asdf.open(path, lazy_load=True) as af:
         image = af.tree.get("roman", {})
@@ -107,8 +107,10 @@ def open_exposure(path, *, element=None):
         if roll is None or not np.isfinite(roll) or not 0 <= roll <= 360:
             roll = wcsinfo.get("roll_ref")
         roll = float(roll) if roll is not None and np.isfinite(roll) and 0 <= roll <= 360 else None
+        planes = image["data"], image["err"], image["dq"]
+        if not lazy:
+            planes = tuple(map(np.asarray, planes))
         yield Exposure(
-            path, selected, detector, np.asarray(image["data"]), np.asarray(image["err"]),
-            np.asarray(image["dq"]), meta.get("wcs"), roll,
+            path, selected, detector, *planes, meta.get("wcs"), roll,
             meta.get("ref_file", {}).get("crds", {}).get("context"),
         )

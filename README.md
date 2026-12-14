@@ -20,6 +20,21 @@ jupyter lab quasar.ipynb
 
 For the command-line tools alone, use `python -m pip install .`. Grizli is built from source by pip. A C compiler may be needed on your platform. The extraction uses Grizli's optimal weighting with Roman's own trace and wavelength model. [Grizli installation](https://grizli.readthedocs.io/en/stable/grizli/install.html)
 
+## Predict a trace from sky coordinates
+
+`get_trace` reads the Level 2 WCS and selects the bundled G150 or P127 CRDS optical model (`ctx0001`). It works offline with just the calibrated ASDF file.
+
+```python
+from roman_wfi_grizli import get_trace
+
+filename = "data/r0108801001001011001_0018_wfi04_grism_cal.asdf"
+xpix, ypix, wave = get_trace(filename, 264.403222, 72.9627402)
+```
+
+Give RA and Dec in ICRS degrees. The three arrays contain zero-based detector X, Y and wavelength in Å for the first order. Pass `wavelength=[15207.0]` to evaluate a specific wavelength. The undispersed position must be on the detector. The returned trace can extend beyond its edges.
+
+The bundled models have ground calibration. To apply [stellar registration](#stellar-registration), pass `registration_stars="examples/pfac_lens/stars.csv"` for this exposure or supply your own matching CSV for another exposure.
+
 ## PFAC lens demo
 
 From the installed checkout, run the script or open `jupyter lab lens.ipynb` for a walkthrough.

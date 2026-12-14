@@ -1,11 +1,16 @@
 """Evaluate Roman WFI optical reference models at one undispersed position."""
 
 from dataclasses import dataclass
+from functools import cache
+from importlib.resources import as_file, files
 from pathlib import Path
+import warnings
 
 import numpy as np
 from numpy.polynomial.polynomial import polyval, polyval2d
 import yaml
+
+from .registration import fit_registration, read_stars
 
 
 REFERENCE_NAMES = {
@@ -172,6 +177,36 @@ class OpticalModel:
         if not np.all(np.isfinite([trace_x, trace_y])):
             raise ValueError(f"Nonfinite trace from {self.path} for detector {detector}")
         return Trace(wavelength, trace_x, trace_y)
+
+
+@cache
+def _bundled_model(element):
+    with as_file(files(__package__) / "references" / REFERENCE_NAMES[element]) as path:
+        return OpticalModel(path)
+
+
+def get_trace(filename, ra, dec, *, wavelength=None, registration_stars=None):
+    """Return (xpix, ypix, wavelength) arrays for a first-order G150 or P127 trace.
+
+    Give ICRS degrees and optionally wavelengths in Å. Pixels are zero-based
+    on the input detector. The direct position must lie on it, but the trace
+    can extend off its edges. Supply a stellar match CSV to register the trace.
+    """
+    from .products import open_exposure
+
+    with open_exposure(filename, lazy=True) as exp:
+        x, y = exp.detector_position((ra, dec))
+        model = _bundled_model(exp.element)
+        trace = model.trace(exp.detector, x, y, wavelength=wavelength)
+        if registration_stars is None:
+            return trace.x, trace.y, trace.wavelength
+
+        xy, offsets = read_stars(registration_stars, exp)
+        fit = fit_registration(model, exp.detector, exp.wcs, xy, offsets)
+        if fit.extrapolated(x, y):
+            warnings.warn("Extrapolating registration outside the stellar hull.", stacklevel=2)
+        dx, dy = fit.offset(x, y)
+        return trace.x + dx, trace.y + dy, trace.wavelength
 
 
 class AbsoluteFlux:

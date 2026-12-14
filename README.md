@@ -9,7 +9,7 @@ Extract a 1D spectrum and its 2D trace at a known position in Roman WFI grism (G
 
 ## Install
 
-From the repository root, using Python 3.12:
+The package accepts Python 3.11–3.14 and NumPy 1.26 or 2.x. Python 3.13 and 3.14 require NumPy 2.x and may build Photutils from source. The example below uses Python 3.12 from the repository root.
 
 ```bash
 python3.12 -m venv .venv

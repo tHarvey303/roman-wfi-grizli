@@ -17,7 +17,7 @@ For multiple exposures or a crowded field, continue with these examples.
 
 ## Install
 
-The package accepts Python 3.11–3.14 and NumPy 1.26 or 2.x. Python 3.13 and 3.14 require NumPy 2.x and may build Photutils from source. The example below uses Python 3.12 from the repository root.
+The package accepts Python 3.11–3.15 and NumPy 1.26 or 2.x. Python 3.13 and newer require NumPy 2.x. The example below uses Python 3.12 from the repository root.
 
 ```bash
 python3.12 -m venv .venv
@@ -26,7 +26,11 @@ python -m pip install -e '.[notebook]'
 jupyter lab first_spectrum.ipynb
 ```
 
-For the command-line tools alone, use `python -m pip install .`. Grizli is built from source by pip. A C compiler may be needed on your platform. The extraction uses Grizli's optimal weighting with Roman's own trace and wavelength model. [Grizli installation](https://grizli.readthedocs.io/en/stable/grizli/install.html)
+With uv, use `uv sync --python 3.15 --extra notebook` and then `uv run --extra notebook jupyter lab first_spectrum.ipynb`. For the command-line tools alone, use `python -m pip install .`.
+
+Grizli and some dependencies may build from source. On Python 3.15, you may need C and C++ compilers and development headers for HDF5, JPEG and zlib. See the [h5py build instructions](https://docs.h5py.org/en/stable/build.html#source-installation) and [Grizli installation guide](https://grizli.readthedocs.io/en/stable/grizli/install.html).
+
+The extraction uses Grizli's optimal weighting with Roman's own trace and wavelength model.
 
 ## In-flight G150 model
 

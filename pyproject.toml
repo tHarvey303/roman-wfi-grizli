@@ -7,7 +7,7 @@ name = "roman-wfi-grizli"
 version = "0.1.0"
 description = "Roman WFI slitless spectroscopy with stellar registration and joint Grizli extraction"
 readme = "README.md"
-requires-python = ">=3.11,<3.15"
+requires-python = ">=3.11,<3.16"
 dependencies = [
   "asdf>=4.1",
   "astropy>=6",

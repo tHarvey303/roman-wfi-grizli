@@ -294,8 +294,9 @@ def measure_gaia_stars(filename, *, absflux=None, catalogue=None, optmodel=None)
     for offline use. ABSFLUX sets the continuum template. GDPS uses fixed
     wavelength anchors for the edges regardless of the template.
     Return an Astropy table including rejected candidates and an accepted flag.
-    Pass that table as registration_stars to get_trace or find_contaminants
-    with the same optmodel. G150 defaults to GDPS with its bundled 20261214
+    Pass that table as registration_stars to get_trace_offset, get_trace,
+    find_contaminants or extract_wfi.main with the same optmodel.
+    G150 defaults to GDPS with its bundled 20261214
     ABSFLUX file. Supply ABSFLUX for the ctx0001 models, including P127.
     """
     with open_exposure(filename) as exposure:

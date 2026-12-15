@@ -144,6 +144,16 @@ def fit_registration(model, detector, wcs, xy, offsets, *, robust=False):
                         ConvexHull(xy).equations)
 
 
+def _matches_exposure(row, exposure, source, line):
+    """Select the same rows for the fit and the per-exposure REGSTARS table."""
+    filename = row.get("file") or row.get("path")
+    if filename:
+        return Path(filename).name == exposure.path.name
+    if "file" in row.keys() or "path" in row.keys():
+        raise ValueError(f"{source}:{line}: missing exposure filename.")
+    return True
+
+
 def read_stars(path, exposure, *, model=None, require_file=False, allow_empty=False):
     """Read accepted stars from a measured Astropy table or an EDF-N/PFAC style CSV."""
     positions, offsets, ids = [], [], set()
@@ -157,11 +167,8 @@ def read_stars(path, exposure, *, model=None, require_file=False, allow_empty=Fa
             raise ValueError("Multi-exposure star tables need a file or path column.")
         for line, record in enumerate(rows, 2):
             row = dict(record) if table else record
-            filename = row.get("file") or row.get("path")
-            if filename and Path(filename).name != exposure.path.name:
+            if not _matches_exposure(row, exposure, path, line):
                 continue
-            if not filename and columns.intersection({"file", "path"}):
-                raise ValueError(f"{path}:{line}: missing exposure filename.")
             accepted = str(row.get("accepted", "true")).lower().strip()
             if accepted in ("0", "false", "no"):
                 continue

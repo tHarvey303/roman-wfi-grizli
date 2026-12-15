@@ -299,7 +299,7 @@ def _target_trace(exp, model, ra, dec, stars, *, order=1, wavelength=None, allow
         dx, dy = fit.offset(x, y)
         if fit.extrapolated(x, y):
             hull = "map training" if field_registration is not None else "stellar"
-            warnings.warn(f"Extrapolating registration outside the {hull} hull.", stacklevel=3)
+            warnings.warn(f"{exp.path.name}: Extrapolating registration outside the {hull} hull.", stacklevel=3)
 
     def predict(wave):
         t = model.trace(exp.detector, *model_xy, order=order, wavelength=wave)
@@ -309,11 +309,11 @@ def _target_trace(exp, model, ra, dec, stars, *, order=1, wavelength=None, allow
     if not exp.on_detector(x, y):
         # A requested line can miss the chip even if the full trace crosses it.
         _check_footprint(exp, x, y, trace if wavelength is None else predict(None))
-    return trace, fit
+    return trace, fit, (float(dx), float(dy))
 
 
 def get_trace(filename, ra, dec, *, order=1, wavelength=None, optmodel=None, registration_stars=None,
-              field_registration=None, clip=False, allow_off_detector=True):
+              field_registration=None, clip=False, allow_off_detector=True, return_offset=False):
     """Return (xpix, ypix, wavelength) arrays for G150 (0, 1, 2) or P127 (1).
 
     Give ICRS degrees and optionally wavelengths in Å. Pixels are zero-based
@@ -325,15 +325,45 @@ def get_trace(filename, ra, dec, *, order=1, wavelength=None, optmodel=None, reg
     stellar match CSV, measure_gaia_stars table or a register_field solution
     (field_registration) supplies first-order shifts,
     approximate for other orders.
+
+    Set return_offset=True to append (dx, dy) as a fourth result. These
+    signed detector pixels have already been added to the trace before
+    clipping. Without registration the offset is (0., 0.).
     """
     from .products import open_exposure
 
     with open_exposure(filename, lazy=True) as exp:
-        trace, _ = _target_trace(exp, _select_model(exp.element, optmodel), ra, dec, registration_stars,
-                                 order=order, wavelength=wavelength, allow_off_detector=allow_off_detector,
-                                 field_registration=field_registration)
+        trace, _, offset = _target_trace(
+            exp, _select_model(exp.element, optmodel), ra, dec, registration_stars,
+            order=order, wavelength=wavelength, allow_off_detector=allow_off_detector,
+            field_registration=field_registration)
         keep = exp.on_detector(trace.x, trace.y) if clip else slice(None)
-        return trace.x[keep], trace.y[keep], trace.wavelength[keep]
+        result = trace.x[keep], trace.y[keep], trace.wavelength[keep]
+        return (*result, offset) if return_offset else result
+
+
+def get_trace_offset(filename, ra, dec, *, registration_stars=None, field_registration=None,
+                     optmodel=None, allow_off_detector=True):
+    """Preview the first-order (dx, dy) in detector pixels at an ICRS target.
+
+    Supply the table from measure_gaia_stars or its CSV as registration_stars,
+    or a register_field solution or ECSV as field_registration. The result is
+    the full translation to add to the unregistered optical model at this
+    position, including any detector map and field rotation. The same model,
+    footprint and extrapolation checks apply as in get_trace.
+    """
+    from .products import open_exposure
+
+    if registration_stars is None and field_registration is None:
+        raise ValueError("Supply registration_stars or field_registration to preview an offset.")
+    with open_exposure(filename, lazy=True) as exp:
+        model = _select_model(exp.element, optmodel)
+        # A translation is independent of wavelength. Only off-detector
+        # targets need the full trace for the footprint check.
+        _, _, offset = _target_trace(
+            exp, model, ra, dec, registration_stars, wavelength=[model.reference_wavelength],
+            field_registration=field_registration, allow_off_detector=allow_off_detector)
+        return offset
 
 
 class AbsoluteFlux:

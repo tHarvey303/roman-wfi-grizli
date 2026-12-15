@@ -165,7 +165,7 @@ def find_contaminants(filename, ra, dec, catalogue, *, orders=None, padding=10, 
     table = _target_catalogue(catalogue, ra, dec, target_id)
     with open_exposure(filename, lazy=True) as exp:
         model = _select_model(exp.element, optmodel)
-        target, fit = _target_trace(exp, model, ra, dec, registration_stars,
-                                    field_registration=field_registration)
+        target, fit, _ = _target_trace(exp, model, ra, dec, registration_stars,
+                                       field_registration=field_registration)
         matches, _ = _search(exp, model, target, table, orders=orders, padding=padding, fit=fit)
         return matches

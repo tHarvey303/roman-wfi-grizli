@@ -20,7 +20,7 @@ def _limits(a, b, length):
 def plot_registration(filename, sky, stars, predicted, registered):
     """Show detector positions and a sideways strip of the actual L2 pixels."""
     x0, y0, _ = predicted
-    x1, y1, _ = registered
+    x1, y1, _ = registered[:3]
     with open_exposure(filename, lazy=True) as image:
         target = image.detector_position(sky)
         height, width = image.science.shape
@@ -50,6 +50,10 @@ def plot_registration(filename, sky, stars, predicted, registered):
 
     # Subtract a median for contrast only. The extraction uses the original L2 file.
     strip.set_title("Where does the spectrum fall?", loc="left", weight="bold", pad=10)
+    if len(registered) == 4:
+        dx, dy = registered[3]
+        strip.set_title(f"Target shift   ΔX {dx:+.3f} px   ΔY {dy:+.3f} px",
+                        loc="right", fontsize=11, color="#00645f", pad=10)
     valid = pixels[np.isfinite(pixels)]
     if not valid.size:
         raise ValueError("No unflagged pixels in the trace window. Check another exposure.")

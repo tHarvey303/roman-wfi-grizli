@@ -12,7 +12,7 @@ Extract a 1D spectrum and its 2D trace at a known position in Roman WFI grism (G
 
 For multiple exposures or a crowded field, continue with these examples.
 
-1. [Extract a Roman quasar](quasar.ipynb) combines four grism and prism exposures (about 850 MB) and plots Hβ and [O III]. Set `compare_gaia = True` to compare `get_trace` predictions using Gaia and the supplied offsets for the first exposure of each disperser. The extraction keeps the supplied offsets. In our test the second prism exposure yielded only four consistent Gaia matches.
+1. [Extract a Roman quasar](quasar.ipynb) combines four grism and prism exposures (about 850 MB) and plots Hβ and [O III]. Set `compare_gaia = True` to see the Gaia and supplied offsets side by side for the first exposure of each disperser. The extraction keeps the supplied offsets. In our test the second prism exposure yielded only four consistent Gaia matches.
 2. [Separate the PFAC lens and four lensed images](lens.ipynb) fits five overlapping spectra with bundled stellar matches or fresh Gaia measurements. It also shows how to select neighbours from a catalogue and inspect `order_mask`. Run the [Python script](lens.py) for the five spectra and [summary plot](examples/pfac_lens/preview.png).
 
 ## Install
@@ -47,7 +47,8 @@ filename = "data/r0104206003001004001_0001_wfi11_grism_cal.asdf"
 sky = (267.97186223, 64.81190427)
 raw = get_trace(filename, *sky)
 stars = measure_gaia_stars(filename, catalogue="examples/first_spectrum/gaia_dr3.csv")
-x, y, wave = get_trace(filename, *sky, registration_stars=stars)
+x, y, wave, (dx, dy) = get_trace(filename, *sky, registration_stars=stars, return_offset=True)
+print(f"Target shift   DX={dx:+.3f}, DY={dy:+.3f} pixels")
 hits = find_contaminants(filename, *sky, "examples/first_spectrum/sources.csv",
                          registration_stars=stars)
 ```
@@ -91,7 +92,7 @@ x2, y2, wave2 = get_trace(filename, 264.403222, 72.9627402, order=2, clip=True)
 
 By default the arrays span the full model grid. The direct position can lie outside the detector if the dispersed trace intersects it. Such positions require WCS extrapolation and generate a warning. Use `allow_off_detector=False` for the strict direct-position check. Clipping uses pixel edges and preserves wavelength order.
 
-For [stellar registration](#stellar-registration), pass `registration_stars="examples/pfac_lens/gdps/stars.csv"` for this exposure or measure new matches with `measure_gaia_stars`.
+For [stellar registration](#stellar-registration), pass `registration_stars="examples/pfac_lens/gdps/stars.csv"` for this exposure or measure new matches with `measure_gaia_stars`. Add `return_offset=True` to get the applied `(dx, dy)` as a fourth result, even if clipping removes some or all samples. With no registration the shift is `(0., 0.)`.
 
 ## Find and fit contaminating sources
 
@@ -195,7 +196,30 @@ Run either command with `--help` for aperture, masking, and display options.
 
 ## Stellar registration
 
-Choose one of `--gaia`, `--gaia-catalogue FILE`, `--registration-stars CSV` or a manual `--trace-offset`. Each works with `--sky`, `--xy` and `--components`. Only `--gaia` queries the archive.
+Choose one of `--gaia`, `--gaia-catalogue FILE`, `--registration-stars CSV`, `--field-registration ECSV` or a manual `--trace-offset`. Each works with `--sky`, `--xy` and `--components`. Only `--gaia` queries the archive.
+
+### Preview the shift at your target
+
+The stellar fit varies across the detector. Use `get_trace_offset` to evaluate it at your target before extracting a spectrum. Positive DX and DY move the trace towards larger detector X and Y. The extractor prints the signed shift for each requested target or component in each exposure and records it in the `SPECTRUM` header as `TRACE_DX` and `TRACE_DY`.
+
+```python
+from roman_wfi_grizli import get_trace_offset, measure_gaia_stars
+from roman_wfi_grizli.extract_wfi import main as extract
+
+filename = "data/r0104206003001004001_0001_wfi11_grism_cal.asdf"
+sky = (267.97186223, 64.81190427)
+stars = measure_gaia_stars(filename, catalogue="examples/first_spectrum/gaia_dr3.csv")
+dx, dy = get_trace_offset(filename, *sky, registration_stars=stars)
+print(f"DX={dx:+.3f}, DY={dy:+.3f} pixels")  # DX=-0.857, DY=+0.196 pixels
+
+# Reuse the measurements directly. The extractor applies the shift once.
+extract([filename, "--sky", *map(str, sky), "-o", "registered.fits"],
+        registration_stars=stars)
+```
+
+Pass the same table to `get_trace` and `find_contaminants` so each source gets its own correction. Omit `--trace-offset` when using a fit. For several exposures, combine the tables with `astropy.table.vstack` and keep the `file` column. All four Python calls accept a saved CSV path as `registration_stars` too.
+
+For a [field fit](#register-a-field-using-other-detectors), use `get_trace_offset(filename, *sky, field_registration=solution)` with the solution or saved ECSV. The target shift includes the shared pointing shift, any fitted rotation and any detector map. For example, the WFI01 prism exposure in the quasar demo has a shared shift of (+0.33, −1.57) pixels and a total shift at the quasar of (−30.06, −11.77) pixels.
 
 ### Measure stars from Gaia DR3
 
@@ -211,15 +235,7 @@ For each exposure the code tries up to 48 bright candidates with G < 18, RUWE < 
 
 Inspect the `REGSTARS` table in each exposure's FITS output or the optional CSV. Both include Gaia source IDs in `star`, propagated coordinates, offsets, edge diagnostics and an `accepted` flag. Reuse the CSV with `--registration-stars outputs/stars.csv` on the same exposures to skip the query and measurement. The Gaia list serves registration. Use a separate source list for [contamination modelling](#find-and-fit-contaminating-sources).
 
-Python users can pass the measured table directly to `get_trace` and `find_contaminants`. For offline use, supply a local Gaia file or Astropy table via the `catalogue` argument to `measure_gaia_stars`.
-
-```python
-from roman_wfi_grizli import get_trace, measure_gaia_stars
-
-filename = "data/r0108801001001011001_0018_wfi04_grism_cal.asdf"
-stars = measure_gaia_stars(filename)
-xpix, ypix, wave = get_trace(filename, 264.403222, 72.9627402, registration_stars=stars)
-```
+In Python, `measure_gaia_stars(filename)` queries Gaia DR3. For offline use, pass a local Gaia file or Astropy table via `catalogue` as in the [preview example](#preview-the-shift-at-your-target). For P127, supply the matching `absflux` file as well.
 
 ### Supply measured offsets
 
@@ -320,7 +336,7 @@ Run the synthetic tests from the installed project root with `python -m unittest
 | Extension | Contents |
 | --- | --- |
 | `SPECTRUM` | Native wavelength centers and edges in Å, trace coordinates, rates and uncertainties in DN/s per dispersion pixel, usable profile fraction, and optional flux density in erg s⁻¹ cm⁻² Å⁻¹. |
-| `REGSTARS` | With `--gaia` or `--gaia-catalogue`, one table per exposure with propagated positions, stellar trace measurements and the `accepted` flag. |
+| `REGSTARS` | With `--gaia`, `--gaia-catalogue` or a measured table passed from Python, one table of stellar measurements per exposure including rejected candidates. |
 | `OVERLAPS` | With `--catalogue`, one table per exposure with source IDs, orders, detector rows, separations and wavelength ranges. The matching `SPECTRUM` records `NNEIGH` and `order_mask`. |
 | `SCIENCE`, `ERROR`, `CONTAMINATION`, `VALID`, `PROFILE` | Rectified cutouts in increasing wavelength order. The science cutout contains the input samples before background or contamination subtraction. |
 | `DETECTOR_X`, `DETECTOR_Y` | Original detector pixel coordinates for the cutout samples. |

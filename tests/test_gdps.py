@@ -14,7 +14,7 @@ from astropy.io import fits
 from astropy.table import Table
 import numpy as np
 
-from roman_wfi_grizli import find_contaminants, gdps, get_trace, register_field
+from roman_wfi_grizli import find_contaminants, gdps, get_trace, get_trace_offset, register_field
 from roman_wfi_grizli.download import download_references
 from roman_wfi_grizli.extract_wfi import main
 from roman_wfi_grizli.extraction import _sample_trace
@@ -165,6 +165,7 @@ class GDPSTests(unittest.TestCase):
         field.write(solution)
         for reg in [dict(registration_stars=stars), dict(field_registration=solution)]:
             x, y, _ = get_trace("test.asdf", *SKY, wavelength=[15040.], **reg)
+            np.testing.assert_allclose(get_trace_offset("test.asdf", *SKY, **reg), [2., -3.])
             np.testing.assert_allclose([x[0], y[0]], [66.90495728, 3442.31261969], atol=1.e-8, rtol=0)
             with self.assertRaisesRegex(ValueError, "different"):
                 get_trace("test.asdf", *SKY, optmodel="ctx0001", **reg)

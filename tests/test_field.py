@@ -11,7 +11,7 @@ from astropy.io import fits
 from astropy.table import Table
 import numpy as np
 
-from roman_wfi_grizli import FieldRegistration, find_contaminants, get_trace, register_field
+from roman_wfi_grizli import FieldRegistration, find_contaminants, get_trace, get_trace_offset, register_field
 from roman_wfi_grizli import extract_wfi
 from roman_wfi_grizli.field import _DetectorMap, _lever, _maps, _projection, _solve
 from roman_wfi_grizli.products import open_exposure
@@ -162,7 +162,7 @@ class FieldTests(unittest.TestCase):
 
     def test_cli_field_metadata_and_exclusions(self):
         self.enterContext(redirect_stderr(io.StringIO()))
-        self.enterContext(redirect_stdout(io.StringIO()))
+        log = self.enterContext(redirect_stdout(io.StringIO()))
         self.mode = "P127"
         field = self.root / "field.ecsv"
         out = self.root / "p127.fits"
@@ -172,6 +172,8 @@ class FieldTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 extract_wfi.main(args + extra)
         extract_wfi.main(args)
+        dx, dy = get_trace_offset(self.target, 200., 20., field_registration=field)
+        self.assertIn(f"target trace offset DX={dx:+.3f}, DY={dy:+.3f} pixels", log.getvalue())
         with fits.open(out, checksum=True) as hdus:
             hdr = hdus["SPECTRUM", 1].header
             self.assertEqual(hdr["REGMETH"], "FIELD")
@@ -179,4 +181,6 @@ class FieldTests(unittest.TestCase):
             self.assertEqual(hdr["REGSCA"], "01,04")
             self.assertEqual(hdr["REGNSTAR"], 8)
             self.assertAlmostEqual(hdr["REGSHY"], -4.)
+            self.assertFalse(np.allclose([dx, dy], [hdr["REGSHX"], hdr["REGSHY"]]))
+            np.testing.assert_allclose([dx, dy], [hdr["TRACE_DX"], hdr["TRACE_DY"]])
             self.assertGreater(len(hdus["SPECTRUM", 1].data), 100)

@@ -56,7 +56,7 @@ class CLITests(unittest.TestCase):
                      "--components", str(self.catalog), "-o", str(self.output)]
         self.enterContext(patch.object(cli, "OpticalModel", return_value=Model()))
         self.enterContext(patch.object(cli, "open_exposure", side_effect=self.frame))
-        self.enterContext(redirect_stdout(io.StringIO()))
+        self.stdout = self.enterContext(redirect_stdout(io.StringIO()))
         self.enterContext(redirect_stderr(io.StringIO()))
 
     def frame(self, path, **kwargs):
@@ -93,6 +93,51 @@ class CLITests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             cli.main(self.args)
         self.assertFalse((self.output/"p127_a.fits").exists())
+
+    def test_in_memory_stars_and_offsets_for_each_exposure_and_component(self):
+        table = Table.read(self.stars, format="ascii.csv")
+        table["dx"] = table["dx"] + (table["x"] - 11)/8.
+        table["dy"] = (table["y"] - 13)/4.
+        table["accepted"] = True
+        table.add_row(("a.asdf", 10., 10., 90., 90., False))
+        flags = self.args[:4] + self.args[6:] + ["--max-registration-rms", "1", "1"]
+        cli.main(flags, registration_stars=table)
+        log = self.stdout.getvalue()
+        self.assertEqual(log.count("trace offset"), 4)
+        for name, x, y in (("a", 11., 12.25), ("b", 14., 13.25)):
+            with fits.open(self.output/f"p127_{name}.fits", checksum=True) as hdus:
+                self.assertNotIn("REGFILE", hdus[0].header)
+                for i, (file, base, n) in enumerate([("a.asdf", 1., 5), ("b.asdf", -1., 4)], 1):
+                    rows = hdus["REGSTARS", i].data
+                    self.assertEqual(len(rows), n)
+                    self.assertTrue(np.all(rows["file"] == file))
+                    self.assertEqual(rows["accepted"].sum(), 4)
+                    hdr = hdus["SPECTRUM", i].header
+                    self.assertEqual(hdr["REGNSTAR"], 4)
+                    dx, dy = hdr["TRACE_DX"], hdr["TRACE_DY"]
+                    np.testing.assert_allclose([dx, dy], [base + (x-11)/8., (y-13)/4.])
+                    self.assertIn(f"{file}: {name} trace offset DX={dx:+.3f}, DY={dy:+.3f} pixels", log)
+
+    def test_in_memory_stars_require_unambiguous_registration(self):
+        table = Table.read(self.stars, format="ascii.csv")
+        flags = self.args[:4] + self.args[6:]
+        for extra in (["--registration-stars", str(self.stars)], ["--gaia"], ["--gaia-catalogue", "stars.csv"],
+                      ["--field-registration", "static"]*2, ["--trace-offset", "1", "2"]*2):
+            with self.subTest(extra=extra), self.assertRaises(SystemExit):
+                cli.main(flags + extra, registration_stars=table)
+        with self.assertRaises(SystemExit):
+            cli.main(flags, registration_stars=table["x", "y", "dx", "dy"])
+        self.assertFalse(self.output.exists())
+
+    def test_python_csv_reuse_and_output_protection(self):
+        args = ["a.asdf", "--xy", "11", "12.25", "--optmodel", "unused.yaml"]
+        path = self.root / "python.fits"
+        cli.main(args + ["-o", str(path)], registration_stars=self.stars)
+        with fits.open(path) as hdus:
+            self.assertEqual(hdus[0].header["REGFILE"], "stars.csv")
+            self.assertAlmostEqual(hdus["SPECTRUM", 1].header["TRACE_DX"], 1.)
+        with self.assertRaises(SystemExit):
+            cli.main(args + ["--overwrite", "-o", str(self.stars)], registration_stars=self.stars)
 
     def test_automatic_catalogue_fit(self):
         args = self.args[:6] + ["--sky", "11", "12.25", "--catalogue", str(self.catalog)]

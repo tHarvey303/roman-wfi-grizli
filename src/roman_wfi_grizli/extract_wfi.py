@@ -19,7 +19,7 @@ from .contaminants import _search, _target_catalogue
 from .extraction import calibrate, combine, extract
 from .field import _DetectorMap, _bind
 from .gaia import _measure_stars
-from .registration import fit_registration, read_stars
+from .registration import _matches_exposure, fit_registration, read_stars
 from .products import dispersion_position_angle, open_exposure
 from .roman_trace import (ABSFLUX_NAMES, DEFAULT_MODELS, REFERENCE_NAMES,
                           AbsoluteFlux, OpticalModel, _bundled_model, _check_footprint, _model_xy)
@@ -79,7 +79,7 @@ def write_exposure(output, index, info, result, overlaps=None):
         output.append(image)
 
 
-def parse_arguments(argv=None):
+def parse_arguments(argv=None, *, registration_stars=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("exposure", type=Path, nargs="+", help="Roman L2 _cal.asdf files for the same target and disperser")
     position = parser.add_mutually_exclusive_group(required=True)
@@ -144,6 +144,15 @@ def parse_arguments(argv=None):
     if args.save_registration_stars and not automatic:
         parser.error("--save-registration-stars requires --gaia or --gaia-catalogue")
     registered = args.registration_stars is not None or automatic or bool(args.field_registration)
+    args.star_table = None
+    if registration_stars is not None:
+        if registered or args.trace_offset:
+            parser.error("registration_stars cannot be combined with another registration or --trace-offset")
+        if isinstance(registration_stars, Table):
+            args.star_table = registration_stars
+        else:
+            args.registration_stars = Path(registration_stars)
+        registered = True
     if registered and len({path.name for path in args.exposure}) != count:
         parser.error("stellar registration requires unambiguous exposure filenames")
     if args.max_registration_rms is not None:
@@ -227,7 +236,8 @@ def _registration(args, exposure, model, stars=None, index=0):
         mapping = _bind(exposure, model, args.field_registration[index])
         fit = mapping.field
         if fit is not None:
-            print(f"{exposure.path.name}: field shift {fit.shift.round(2)} pixels from "
+            print(f"{exposure.path.name}: shared pointing shift "
+                  f"DX={fit.shift[0]:+.3f}, DY={fit.shift[1]:+.3f} pixels from "
                   f"{fit.nstars} stars on {len(fit.detectors)} detectors")
             if args.max_registration_rms and np.any(fit.loo_rms > args.max_registration_rms):
                 raise ValueError(f"Field RMS {fit.loo_rms} exceeds --max-registration-rms.")
@@ -321,7 +331,8 @@ def run(args, *, reference_dirs=None, full_paths=False):
     """Extract all exposures, using a common disperser and one registration per frame."""
     # Commissioning scripts also pass namespaces created before these options.
     args = argparse.Namespace(**{
-        "registration_stars": None, "field_registration": None, "max_registration_rms": None, "components": None,
+        "registration_stars": None, "star_table": None, "field_registration": None,
+        "max_registration_rms": None, "components": None,
         "gaia": False, "gaia_catalogue": None, "save_registration_stars": None,
         "neighbor_profile": None, "catalogue": None, "catalogue_padding": None, "target_id": None,
         **vars(args),
@@ -427,6 +438,11 @@ def run(args, *, reference_dirs=None, full_paths=False):
             if automatic:
                 stars = _measure_stars(exposure, model, response, args.gaia_catalogue)
                 measured.append(stars)
+            elif args.star_table is not None:
+                # Keep rejected candidates for diagnostics, just as in --gaia mode.
+                keep = [_matches_exposure(row, exposure, "stellar table", line)
+                        for line, row in enumerate(args.star_table, 2)]
+                stars = args.star_table[np.asarray(keep, dtype=bool)]
             fit = _registration(args, exposure, model, stars, i)
             offset = args.trace_offset[i] if args.trace_offset else (0., 0.)
             traces, metadata = {}, {}
@@ -434,6 +450,9 @@ def run(args, *, reference_dirs=None, full_paths=False):
                 xy = (exposure.detector_position(sky, allow_off_detector=True) if sky is not None
                       else exposure.check_position(args.xy[i], allow_off_detector=True))
                 trace, info = _source_trace(exposure, model, xy, offset, fit, sky)
+                if fit is not None:
+                    print(f"{exposure.path.name}: {name or 'target'} trace offset "
+                          f"DX={info['TRACE_DX']:+.3f}, DY={info['TRACE_DY']:+.3f} pixels")
                 if args.field_registration:
                     info["REGFILE"] = filename(args.field_registration[i])
                 _check_footprint(exposure, *xy, trace)
@@ -514,8 +533,13 @@ def run(args, *, reference_dirs=None, full_paths=False):
         print(paths[name])
 
 
-def main(argv=None, *, reference_dirs=None, full_paths=False):
-    parser, args = parse_arguments(argv)
+def main(argv=None, *, reference_dirs=None, full_paths=False, registration_stars=None):
+    """Run the extractor with CLI arguments and an optional stellar table or CSV path.
+
+    Pass registration_stars instead of a registration flag to reuse measurements
+    from measure_gaia_stars. For multiple exposures, stack the tables with astropy.table.vstack.
+    """
+    parser, args = parse_arguments(argv, registration_stars=registration_stars)
     try:
         run(args, reference_dirs=reference_dirs, full_paths=full_paths)
     except (OSError, ValueError, ImportError) as error:

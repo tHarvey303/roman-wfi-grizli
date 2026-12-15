@@ -7,8 +7,9 @@ import unittest
 from unittest.mock import patch
 
 import numpy as np
+from astropy.table import Table
 
-from roman_wfi_grizli import find_contaminants, get_trace
+from roman_wfi_grizli import find_contaminants, get_trace, get_trace_offset
 from roman_wfi_grizli.contaminants import _intervals
 from roman_wfi_grizli.roman_trace import _bundled_model
 
@@ -54,6 +55,40 @@ class TraceTests(unittest.TestCase):
             x, y, wave = get_trace("a_cal.asdf", 100, 20, wavelength=[15000],
                                    optmodel="ctx0001", registration_stars=stars)
             np.testing.assert_allclose([x, y, wave], [[926.53248642], [1893.62150521], [15000]])
+            np.testing.assert_allclose(get_trace_offset("a_cal.asdf", 100, 20, optmodel="ctx0001",
+                                                        registration_stars=stars), [2., -5.])
+
+    def test_target_offset_is_the_applied_plane_at_the_direct_position(self):
+        x = np.array([750, 750, 1150, 1150, 975])
+        y = np.array([1800, 2200, 1800, 2200, 1950])
+        stars = Table(dict(x=x, y=y, dx=(x-900)/80., dy=(y-2100)/40.,
+                           accepted=[True, True, True, True, False]))
+        stars["dy"][-1] = 100.
+        with exposure("PRISM", "WFI01"):
+            target = ("a_cal.asdf", 100., 20.)  # direct position (1000, 2000)
+            raw_x, raw_y, raw_wave, zero = get_trace(*target, return_offset=True)
+            self.assertEqual(zero, (0., 0.))
+            dx, dy = get_trace_offset(*target, registration_stars=stars)
+            np.testing.assert_allclose([dx, dy], [1.25, -2.5])
+            tx, ty, wave, shift = get_trace(*target, registration_stars=stars, return_offset=True)
+            self.assertEqual(shift, (dx, dy))
+            np.testing.assert_array_equal(wave, raw_wave)
+            np.testing.assert_allclose(tx - raw_x, dx)
+            np.testing.assert_allclose(ty - raw_y, dy)
+            with self.assertWarnsRegex(UserWarning, "stellar hull"):
+                offset = get_trace_offset("a_cal.asdf", 120., 21.5, registration_stars=stars)
+            np.testing.assert_allclose(offset, [3.75, 1.25])
+            with self.assertRaisesRegex(ValueError, "registration_stars"):
+                get_trace_offset(*target)
+
+    def test_offset_available_when_clipping_removes_all_samples(self):
+        stars = Table(dict(x=[900, 1100]*2, y=[1900, 1900, 2100, 2100],
+                           dx=[-2000.]*4, dy=[.123456789]*4))
+        with exposure("PRISM", "WFI01"):
+            _, _, wave, offset = get_trace("a_cal.asdf", 100., 20., registration_stars=stars,
+                                            return_offset=True, clip=True)
+            self.assertEqual(len(wave), 0)
+            np.testing.assert_allclose(offset, [-2000., .123456789], rtol=0., atol=1e-10)
 
     def test_orders_and_batched_coordinates(self):
         for mode, orders in [("G150", (0, 1, 2)), ("P127", (1,))]:
@@ -85,6 +120,19 @@ class TraceTests(unittest.TestCase):
                 get_trace("a.asdf", 100, 44, optmodel="ctx0001", allow_off_detector=False)
             with self.assertRaisesRegex(ValueError, "Nonfinite"):
                 get_trace("a.asdf", np.nan, 44, optmodel="ctx0001")
+
+    def test_preview_checks_full_trace_for_off_detector_target(self):
+        stars = Table(dict(x=[900, 1100]*2, y=[3500, 3500, 3900, 3900],
+                           dx=[2.]*4, dy=[-5.]*4))
+        kwargs = dict(optmodel="ctx0001", registration_stars=stars)
+        with exposure("GRISM", "WFI04"), self.assertWarnsRegex(UserWarning, "extrapolating the WCS"):
+            # Only the blue end lands on the detector.
+            shift = get_trace_offset("a.asdf", 100, 44, **kwargs)
+            np.testing.assert_allclose(shift, [2., -5.])
+            with self.assertRaisesRegex(ValueError, "outside"):
+                get_trace_offset("a.asdf", 100, 44, allow_off_detector=False, **kwargs)
+            with self.assertRaisesRegex(ValueError, "Target and trace"):
+                get_trace_offset("a.asdf", 100, 50, **kwargs)
 
     def test_catalogue_orders_and_target_exclusion(self):
         # The 13500 Å positions of these three orders intersect the

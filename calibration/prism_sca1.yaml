@@ -1,0 +1,10 @@
+# Experimental overlay for the P127 ctx0001 reference. Used only by the check.
+roman:
+  optical_model:
+    trace_corrections:
+      "1":  # order
+        1:  # output SCA
+          # Constant, normalized X and normalized Y of the uncorrected trace.
+          dx_pix: [-27.915, 4.668, 7.593]
+          dy_pix: [4.411, 6.642, -34.909]
+          pedigree: INFLIGHT 2026-10-23 2026-10-23

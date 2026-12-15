@@ -47,6 +47,11 @@ def distortion_basis(wcs, xy):
 
 def _change(model, detector, wcs, xy):
     """Change in the *dispersed* reference position in detector pixels."""
+    if getattr(model, "distortion", None) is not None:
+        # GDPS already projects the sky and distorts every spectral sample.
+        # Only the residual plane should be fitted to these measurements.
+        return np.zeros_like(xy, dtype=float)
+
     def reference(points):
         if hasattr(model, "reference_positions"):
             return model.reference_positions(detector, points)
@@ -139,7 +144,7 @@ def fit_registration(model, detector, wcs, xy, offsets, *, robust=False):
                         ConvexHull(xy).equations)
 
 
-def read_stars(path, exposure, *, require_file=False, allow_empty=False):
+def read_stars(path, exposure, *, model=None, require_file=False, allow_empty=False):
     """Read accepted stars from a measured Astropy table or an EDF-N/PFAC style CSV."""
     positions, offsets, ids = [], [], set()
     table = isinstance(path, Table)
@@ -162,6 +167,12 @@ def read_stars(path, exposure, *, require_file=False, allow_empty=False):
                 continue
             if accepted not in ("1", "true", "yes"):
                 raise ValueError(f"{path}:{line}: invalid accepted flag.")
+            if model is not None and row.get("optmodel_sha256") and row["optmodel_sha256"] != model.sha256:
+                raise ValueError(f"{path}:{line}: stellar offsets were measured with a different OPTMODEL.")
+            if getattr(model, "distortion", None) is not None and not row.get("optmodel_sha256"):
+                raise ValueError(f"{path}:{line}: GDPS needs offsets measured against this model. "
+                                 "Remeasure to generate optmodel_sha256 or use optmodel='ctx0001' "
+                                 "for ground-model offsets.")
             detector = row.get("detector") or row.get("det")
             if detector and detector.upper() != exposure.detector:
                 raise ValueError(f"{path}:{line}: wrong detector for {exposure.path.name}.")

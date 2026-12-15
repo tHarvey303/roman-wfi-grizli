@@ -32,4 +32,4 @@ roman-wfi-quicklook = "roman_wfi_grizli.quicklook:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-roman_wfi_grizli = ["references/*.yaml"]
+roman_wfi_grizli = ["references/*.yaml", "references/roman_wfi_grism_absflux_*.asdf"]

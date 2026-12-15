@@ -13,19 +13,17 @@ from astropy.io import fits
 from matplotlib.figure import Figure
 import numpy as np
 
-from roman_wfi_grizli.download import CRDS_REFERENCES, download
+from roman_wfi_grizli.download import download, download_references
+from roman_wfi_grizli.quicklook import Spectrum, stack_cutouts
 from roman_wfi_grizli.extract_wfi import main as extract
 
 CATALOGS = Path(__file__).resolve().parent / "examples" / "pfac_lens"
-STARS = CATALOGS / "stars.csv"
+STARS = CATALOGS / "gdps" / "stars.csv"
 COMPONENTS = CATALOGS / "components.csv"
 ARCHIVE = "s3://stpubdata/roman/public/1088/L2"
 EXPOSURES = tuple(f"r0108801001001011001_{seq:04d}_wfi{det:02d}_grism_cal.asdf"
                   for seq, det in ((18, 4), (33, 1), (38, 1), (43, 4)))
-# The stellar offsets were measured relative to this particular optical model.
-OPTMODEL = "roman_wfi_grism_optmodel_ctx0001.yaml"
-ABSFLUX = "roman_wfi_grism_absflux_0001.asdf"
-OIII = (1.5062, 1.5207)  # Approximate [O III] doublet positions in the lensed images, µm.
+OIII = (1.5011, 1.5159)  # Approximate [O III] doublet positions in the lensed images, µm.
 
 
 def extract_lens(data, references, output, *, offline=False, overwrite=False,
@@ -38,7 +36,7 @@ def extract_lens(data, references, output, *, offline=False, overwrite=False,
     if field:
         registration = []
         for name in EXPOSURES:
-            solution = CATALOGS / "field" / (name.split("_")[1] + ".ecsv")
+            solution = CATALOGS / "gdps" / "field" / (name.split("_")[1] + ".ecsv")
             registration += ["--field-registration", str(solution)]
     elif gaia or gaia_catalogue is not None:
         registration = ["--gaia"] if gaia else ["--gaia-catalogue", str(gaia_catalogue)]
@@ -56,10 +54,9 @@ def extract_lens(data, references, output, *, offline=False, overwrite=False,
         return download(f"{archive}/{name}", path)
 
     exposures = [stage(data, ARCHIVE, name) for name in EXPOSURES]
-    model = stage(references, CRDS_REFERENCES, OPTMODEL)
-    response = stage(references, CRDS_REFERENCES, ABSFLUX)
+    model, response = download_references("G150", references, calibrate_flux=True)
 
-    # Fit the distortion correction once per exposure, then evaluate it at
+    # Fit the stellar residuals once per exposure, then evaluate it at
     # each component. The joint fit solves for five rates and sky per row.
     # Keep a wide cutout to show all four neighbours. The RMS limits here
     # are example quality cuts in X and Y pixels for these four exposures.
@@ -77,26 +74,11 @@ def extract_lens(data, references, output, *, offline=False, overwrite=False,
 def lens_stack(lens):
     """Bin valid lens cutouts for display only, with identical weights for data and model."""
     pad = lens[0].header["FITPAD"]
-    edges = np.arange(-pad - .5, pad + 1.5), np.linspace(1.45, 1.56, 101)
-    sums = np.zeros((3, len(edges[0]) - 1, len(edges[1]) - 1))
-    for hdu in lens:
-        if hdu.name != "SPECTRUM":
-            continue
-        i, table = hdu.ver, hdu.data
-        x = lens["DETECTOR_X", i].data - table["x"]
-        wave = np.broadcast_to(table["wavelength"] / 1e4, x.shape)
-        sky_sub = lens["SCIENCE", i].data - table["background"]
-        others = lens["CONTAMINATION", i].data
-        err = lens["ERROR", i].data
-        good = lens["VALID", i].data.astype(bool) & np.isfinite(sky_sub + others) & (err > 0)
-        weight = 1 / err[good]**2
-        for total, values in zip(sums, (weight, weight * sky_sub[good], weight * others[good])):
-            total += np.histogram2d(x[good], wave[good], bins=edges, weights=values)[0]
-
-    weights, data, model = sums
-    weights[weights == 0] = np.nan
-    extent = (edges[1][0], edges[1][-1], edges[0][0], edges[0][-1])
-    return data / weights, model / weights, extent
+    cross = np.linspace(-pad - .5, pad + .5, 5 * (2 * pad + 1) + 1)
+    wave = np.linspace(14500., 15600., 101)
+    native = [Spectrum.from_table(hdu.data, calibrated=True) for hdu in lens if hdu.name == "SPECTRUM"]
+    data, model = stack_cutouts(lens, native, wave, cross, return_components=True)
+    return data, model, (wave[0]/1e4, wave[-1]/1e4, cross[0], cross[-1])
 
 
 def on_lens_grid(lens, image):
@@ -141,8 +123,7 @@ def make_figure(output):
             series = [("X", [h["REGSHX"] for h in headers]), ("Y", [h["REGSHY"] for h in headers])]
             bars.axhline(0, color=ink, lw=.7)
         else:
-            series = [(label, [np.hypot(h[key + "RMSX"], h[key + "RMSY"]) for h in headers])
-                      for key, label in [("PLAN", "Plane only"), ("REG", "GWCS + plane")]]
+            series = [(axis, [h["REGRMS" + axis] for h in headers]) for axis in ("X", "Y")]
         for (label, values), shift, color in zip(series, [-.18, .18], ["#abbccd", teal]):
             group = bars.bar(np.arange(len(headers)) + shift, values, .35, label=label, color=color)
             bars.bar_label(group, fmt="%.2f", padding=2, fontsize=9, color=ink)
@@ -166,9 +147,9 @@ def make_figure(output):
             color = amber if name == "lens" else teal
             ax.fill_between(wave, flux - err, flux + err, color=color, alpha=.17, lw=0)
             ax.plot(wave, flux, color=color, lw=1.2)
-            ax.text(.02, .30 if name == "lens" else .78, name.capitalize(),
+            ax.text(.02, .08 if name == "lens" else .78, name.capitalize(),
                     transform=ax.transAxes, color=ink, weight="bold")
-            ax.set(xlim=(1.46, 1.55), ylim=(-2, 5.9), yticks=[0, 4])
+            ax.set(xlim=(1.46, 1.55), ylim=(-2, 6.5), yticks=[0, 4])
             ax.axhline(0, color="#bdc9d2", lw=.65, zorder=-1)
             ax.tick_params(labelbottom=name == "lens", bottom=name == "lens")
             ax.spines[["top", "right", "bottom"]].set_visible(False)
@@ -177,7 +158,7 @@ def make_figure(output):
                     ax.axvline(line, ls="--", lw=1, color=amber)
             else:
                 ax.axvline(markers["B"][0], ls=":", lw=1.5, color=ink)
-                ax.text(markers["B"][0] + .0015, .4, "B λ5007", color=ink, fontsize=9)
+                ax.text(markers["B"][0] + .0015, -1.35, "B λ5007", color=ink, fontsize=9)
                 ax.set_xlabel("Observed wavelength per source (µm)")
             if j == 0:
                 ax.set_title("Joint spectra    ·    [O III] guides for A–D", loc="left",

@@ -13,9 +13,10 @@ import numpy as np
 from scipy.ndimage import gaussian_filter1d
 from scipy.signal import fftconvolve
 
+from . import gdps
 from .products import open_exposure
 from .registration import _change, _design
-from .roman_trace import AbsoluteFlux, OpticalModel, Trace, _bundled_model
+from .roman_trace import AbsoluteFlux, Trace, _bundled_model, _model_xy, _select_model
 
 
 _TAP = "https://gea.esac.esa.int/tap-server/tap/sync"
@@ -130,7 +131,7 @@ def _edge(exposure, ty, tx, dx, dy, expected, direction, radius):
     return rows[test[peak]] - expected, jump[peak] / scatter
 
 
-def _measure(exposure, trace, response, *, search=None):
+def _measure(exposure, trace, response, *, search=None, gdps_edges=False):
     """Correlate a continuum template, then locate its throughput edges in Y."""
     prism = exposure.element == "P127"
     sign = -1 if prism else 1
@@ -176,13 +177,18 @@ def _measure(exposure, trace, response, *, search=None):
     dy = j + lo - rows[0]
     median = np.median(corr)
     score = (b-median)/max(1e-8, 1.4826*np.median(abs(corr-median)))
-    blue = _edge(exposure, ty, tx, dx, dy, rows[0 if sign > 0 else -1], sign, 23 if prism else 70)
+    blue_row, red_row = rows[0 if sign > 0 else -1], rows[-1]
+    if gdps_edges:
+        # GDPS edge corrections are relative to fixed trace wavelengths.
+        # Changing the continuum template must not move this reference.
+        blue_row, red_row = np.rint(np.interp([10000., 19200.], trace.wavelength, trace.y)).astype(int)
+    blue = _edge(exposure, ty, tx, dx, dy, blue_row, sign, 23 if prism else 70)
     if blue is None:
         return None
     if prism:
         # The red cutoff is broad and unreliable for the prism.
         return dx, blue[0], score, *blue, np.nan, np.nan
-    red = _edge(exposure, ty, tx, dx, dy, rows[-1], -1, 70)
+    red = _edge(exposure, ty, tx, dx, dy, red_row, -1, 70)
     if red is None:
         return None
     return dx, .5*(blue[0]+red[0]), score, *blue, *red
@@ -224,25 +230,40 @@ def _measure_candidates(exposure, model, response, catalogue=None, *, predict=No
     if not len(stars):
         return stars, np.zeros(0, dtype=bool)
     measurements = []
+    gdps_edges = model.sha256 == gdps.OPTMODEL_SHA256
     xy = np.column_stack((stars["x"], stars["y"]))
-    traces = model.trace(exposure.detector, *xy.T)
+    positions = _model_xy(exposure, model, xy.T, (stars["ra"], stars["dec"]))
+    traces = model.trace(exposure.detector, *positions)
     # Shift the search window by whole pixels so edge rounding stays on the
     # original pixel grid. Restore that shift in all measured coordinates.
     initial = np.zeros_like(xy) if predict is None else np.rint(predict(xy))
     for x, y, (dx, dy) in zip(traces.x, traces.y, initial):
+        if not np.isfinite(y).all():
+            # A truncated first order cannot constrain both throughput edges.
+            measurements.append((np.nan,)*7)
+            continue
         trace = Trace(traces.wavelength, x + dx, y + dy)
         if predict is None:
-            result = _measure(exposure, trace, response)
+            result = _measure(exposure, trace, response, gdps_edges=gdps_edges)
         else:
-            result = _measure(exposure, trace, response, search=(60, 85, 85))
+            result = _measure(exposure, trace, response, search=(60, 85, 85), gdps_edges=gdps_edges)
             if result is not None:
                 result = np.asarray(result) + [dx, dy, 0, dy, 0, dy, 0]
         measurements.append(result if result is not None else (np.nan,)*7)
     stars["file"] = exposure.path.name
     stars["detector"] = exposure.detector
+    stars["optmodel_sha256"] = model.sha256
     names = ("dx", "dy", "score", "dy_blue", "blue_sn", "dy_red", "red_sn")
     for key, column in zip(names, np.asarray(measurements).T):
         stars[key] = column
+    if gdps_edges:
+        x, y = gdps.field_angles(exposure, stars["ra"], stars["dec"])
+        stars["field_x"], stars["field_y"] = x, y
+        stars["raw_blue"], stars["raw_red"] = stars["dy_blue"].copy(), stars["dy_red"].copy()
+        blue, red = gdps.EDGE_COEFFICIENTS @ gdps.edge_basis(x, y).T
+        stars["dy_blue"] -= blue
+        stars["dy_red"] -= red
+        stars["dy"] = .5 * (stars["dy_blue"] + stars["dy_red"])
     good = (stars["score"] >= 7) & (stars["blue_sn"] >= 3.5)
     if exposure.element == "G150":
         good &= ((stars["red_sn"] >= 3.5) & (np.maximum(stars["red_sn"], stars["blue_sn"]) >= 6)
@@ -266,16 +287,21 @@ def _measure_stars(exposure, model, response, catalogue=None):
     return stars
 
 
-def measure_gaia_stars(filename, *, absflux, catalogue=None, optmodel=None):
+def measure_gaia_stars(filename, *, absflux=None, catalogue=None, optmodel=None):
     """Measure Gaia DR3 first-order trace matches for one Roman L2 exposure.
 
     By default query the public Gaia archive. Pass a local DR3 table or file
-    for offline use. The ABSFLUX file sets the template and edge positions.
+    for offline use. ABSFLUX sets the continuum template. GDPS uses fixed
+    wavelength anchors for the edges regardless of the template.
     Return an Astropy table including rejected candidates and an accepted flag.
     Pass that table as registration_stars to get_trace or find_contaminants
-    with the default bundled optical model. Use custom optmodel measurements
-    only with extractions that use the same reference.
+    with the same optmodel. G150 defaults to GDPS with its bundled 20261214
+    ABSFLUX file. Supply ABSFLUX for the ctx0001 models, including P127.
     """
     with open_exposure(filename) as exposure:
-        model = _bundled_model(exposure.element) if optmodel is None else OpticalModel(optmodel)
+        model = _select_model(exposure.element, optmodel)
+        if absflux is None:
+            if model.sha256 != gdps.OPTMODEL_SHA256:
+                raise ValueError("Supply the matching ABSFLUX file for stellar measurements.")
+            absflux = gdps.ABSFLUX_PATH
         return _measure_stars(exposure, model, AbsoluteFlux(absflux), catalogue)

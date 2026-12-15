@@ -1,0 +1,3 @@
+# Preserve calibration bytes across checkouts, including the hashes in stellar fits.
+src/roman_wfi_grizli/references/*.asdf binary
+src/roman_wfi_grizli/references/*.yaml -text

@@ -11,9 +11,14 @@ import numpy as np
 from numpy.polynomial.polynomial import polyval, polyval2d
 import yaml
 
+from . import gdps
 from .registration import fit_registration, read_stars
 
 
+DEFAULT_MODELS = {"G150": "gdps", "P127": "ctx0001"}
+
+# Commissioning filenames in CRDS. Keep these available for ground-model
+# calibration scripts. Use _reference_names to resolve a model selection.
 REFERENCE_NAMES = {
     "G150": "roman_wfi_grism_optmodel_ctx0001.yaml",
     "P127": "roman_wfi_prism_optmodel_ctx0001.yaml",
@@ -22,6 +27,20 @@ ABSFLUX_NAMES = {
     "G150": "roman_wfi_grism_absflux_0001.asdf",
     "P127": "roman_wfi_prism_absflux_0001.asdf",
 }
+
+
+def _reference_names(element, optmodel=None):
+    """Resolve the optical model and default science flux response."""
+    name = DEFAULT_MODELS[element] if optmodel is None else str(optmodel)
+    if name == "ctx0001":
+        return REFERENCE_NAMES[element], ABSFLUX_NAMES[element]
+    if name == "gdps":
+        if element != "G150":
+            raise ValueError("The GDPS 20261214 model is only available for G150.")
+        # The in-flight response is used for the stellar template only.
+        # See calibration/GDPS.md for the independent photometry check.
+        return gdps.OPTMODEL, ABSFLUX_NAMES[element]
+    raise ValueError(f"Unknown bundled model {name!r}.")
 
 
 @dataclass(frozen=True)
@@ -45,12 +64,7 @@ def _order_name(order):
 
 
 class OpticalModel:
-    """Load a Roman CRDS OPTMODEL YAML or the tutorial v0.5 YAML.
-
-    The modern model uses the IPAC/SSC mapping and trace convention described
-    by roman-grs-pit/roman_disperser. FITS-style reference pixels in the YAML
-    are converted to array coordinates at this boundary.
-    """
+    """Load a GDPS in-flight, CRDS ground or tutorial v0.5 optical model."""
 
     def __init__(self, path):
         self.path = Path(path)
@@ -62,7 +76,13 @@ class OpticalModel:
         reference = document if self._legacy else document["roman"]
         detector = reference["detector_model"]
         optical = reference["optical_model"]
-        self._center = np.array([detector["crpix1"], detector["crpix2"]]) - 1
+        self.distortion = (gdps.ChipDistortion(detector)
+                           if detector.get("chip_distortion") is not None else None)
+        # GDPS overlays trace_sca_x/y directly on the L2 array. The earlier
+        # ctx0001 implementation uses FITS reference pixels with origin 1.
+        self._center = np.array([detector["crpix1"], detector["crpix2"]])
+        if self.distortion is None:
+            self._center -= 1
         self._pixel_scale = float(detector["pixel_scale"])
         self._plate_scale = float(
             detector["pixel_per_mm"] if self._legacy else detector["plate_scale"]
@@ -121,6 +141,15 @@ class OpticalModel:
         centre = self._sca_centers[_detector_number(detector)]
         return self._center + (focal / self._pixel_scale - centre * self._plate_scale) * [self._x_sign, 1.]
 
+    def field_to_sca(self, detector, focal_x, focal_y):
+        """Convert field angles in degrees to the model's direct SCA pixels."""
+        focal = np.stack(np.broadcast_arrays(focal_x, focal_y), axis=-1)
+        xy = self.field_pixels(detector, focal * 3600.)
+        x, y = xy[..., 0], xy[..., 1]
+        if self.distortion is not None:
+            return self.distortion.transform(_detector_number(detector), x, y)
+        return x, y
+
     def trace(
         self, detector, x, y, *, order=1, wavelength=None, output_detector=None
     ) -> Trace:
@@ -132,6 +161,8 @@ class OpticalModel:
         a trace reaching a neighboring detector. Samples off the output SCA
         are retained for the caller to clip against detector bounds. For
         matching arrays of positions, the last output axis is wavelength.
+        With GDPS, supply its distorted reference SCA pixels (field_to_sca),
+        not raw GWCS pixels. Output beyond its distortion margin is NaN.
         """
         source_sca = _detector_number(detector)
         target_sca = source_sca if output_detector is None else _detector_number(output_detector)
@@ -164,6 +195,10 @@ class OpticalModel:
         if not np.all(np.isfinite([x, y])):
             raise ValueError("The undispersed detector position must be finite")
 
+        if self.distortion is not None:
+            x, y = self.distortion.transform(source_sca, x, y, inverse=True)
+            if not np.all(np.isfinite([x, y])):
+                raise ValueError("Direct position outside the GDPS distortion domain.")
         sx, sy = self._sca_centers[source_sca]
         scale = self._plate_scale * self._pixel_scale / 3600
         focal_x = (sx + self._x_sign * (x - self._center[0]) / self._plate_scale) * scale
@@ -193,13 +228,47 @@ class OpticalModel:
         trace_y = self._center[1] + self._plate_scale * (ref_y[..., None] + delta_y * trace_scale - ty)
         if not np.all(np.isfinite([trace_x, trace_y])):
             raise ValueError(f"Nonfinite trace from {self.path} for detector {detector}")
+        if self.distortion is not None:
+            trace_x, trace_y = self.distortion.transform(target_sca, trace_x, trace_y)
         return Trace(wavelength, trace_x, trace_y)
 
 
 @cache
-def _bundled_model(element):
-    with as_file(files(__package__) / "references" / REFERENCE_NAMES[element]) as path:
+def _bundled_model(element, optmodel=None):
+    name, _ = _reference_names(element, optmodel)
+    with as_file(files(__package__) / "references" / name) as path:
         return OpticalModel(path)
+
+
+def _select_model(element, optmodel):
+    if optmodel is None or str(optmodel) in ("gdps", "ctx0001"):
+        return _bundled_model(element, optmodel)
+    model = OpticalModel(optmodel)
+    if model.disperser != {"G150": "GRISM", "P127": "PRISM"}[element]:
+        raise ValueError(f"The optical model is for {model.disperser}, exposure is {element}.")
+    return model
+
+
+def _model_xy(exp, model, xy, sky=None):
+    """Convert one or many L2 positions to the optical model's input frame.
+
+    Retain the original L2 pixels for footprint tests and registration.
+    GDPS projects the sky directly, then round-trips through the reference
+    SCA with separate forward and inverse polynomials even for width one.
+    """
+    if getattr(model, "distortion", None) is None:
+        return xy
+    if sky is None:
+        if exp.wcs is None:
+            raise ValueError("GDPS needs the L2 WCS to project --xy onto the sky.")
+        sky = exp.wcs(*xy, with_bounding_box=False)
+    x, y = model.field_to_sca(exp.detector, *gdps.field_angles(exp, *sky))
+    # A forward transform near the margin can move a catalogue entry beyond
+    # the inverse polynomial's domain. Exclude it before batch evaluation.
+    valid = model.distortion.valid(x, y)
+    if np.ndim(x) == 0 and not valid:
+        raise ValueError(f"Direct position outside the GDPS distortion domain of {exp.detector}.")
+    return np.where(valid, x, np.nan), np.where(valid, y, np.nan)
 
 
 def _check_footprint(exp, x, y, trace):
@@ -216,6 +285,7 @@ def _target_trace(exp, model, ra, dec, stars, *, order=1, wavelength=None, allow
                   field_registration=None):
     """Predict a target and retain its stellar fit to register the rest of the field."""
     x, y = exp.detector_position((ra, dec), allow_off_detector=allow_off_detector)
+    model_xy = _model_xy(exp, model, (x, y), (ra, dec))
     fit = None
     dx = dy = 0.
     if field_registration is not None:
@@ -224,7 +294,7 @@ def _target_trace(exp, model, ra, dec, stars, *, order=1, wavelength=None, allow
             raise ValueError("Choose either registration_stars or field_registration.")
         fit = _bind(exp, model, field_registration)
     elif stars is not None:
-        fit = fit_registration(model, exp.detector, exp.wcs, *read_stars(stars, exp))
+        fit = fit_registration(model, exp.detector, exp.wcs, *read_stars(stars, exp, model=model))
     if fit is not None:
         dx, dy = fit.offset(x, y)
         if fit.extrapolated(x, y):
@@ -232,7 +302,7 @@ def _target_trace(exp, model, ra, dec, stars, *, order=1, wavelength=None, allow
             warnings.warn(f"Extrapolating registration outside the {hull} hull.", stacklevel=3)
 
     def predict(wave):
-        t = model.trace(exp.detector, x, y, order=order, wavelength=wave)
+        t = model.trace(exp.detector, *model_xy, order=order, wavelength=wave)
         return Trace(t.wavelength, t.x + dx, t.y + dy)
 
     trace = predict(wavelength)
@@ -242,12 +312,15 @@ def _target_trace(exp, model, ra, dec, stars, *, order=1, wavelength=None, allow
     return trace, fit
 
 
-def get_trace(filename, ra, dec, *, order=1, wavelength=None, registration_stars=None,
+def get_trace(filename, ra, dec, *, order=1, wavelength=None, optmodel=None, registration_stars=None,
               field_registration=None, clip=False, allow_off_detector=True):
     """Return (xpix, ypix, wavelength) arrays for G150 (0, 1, 2) or P127 (1).
 
     Give ICRS degrees and optionally wavelengths in Å. Pixels are zero-based
     on the input detector. Set clip=True for on-detector samples only.
+    Defaults to in-flight GDPS for G150 and ctx0001 for P127.
+    Set optmodel="ctx0001" for the ground G150 model or supply a YAML path.
+    GDPS returns NaN outside its 1000-pixel distortion margin.
     An off-detector direct position requires an intersecting trace. The
     stellar match CSV, measure_gaia_stars table or a register_field solution
     (field_registration) supplies first-order shifts,
@@ -256,7 +329,7 @@ def get_trace(filename, ra, dec, *, order=1, wavelength=None, registration_stars
     from .products import open_exposure
 
     with open_exposure(filename, lazy=True) as exp:
-        trace, _ = _target_trace(exp, _bundled_model(exp.element), ra, dec, registration_stars,
+        trace, _ = _target_trace(exp, _select_model(exp.element, optmodel), ra, dec, registration_stars,
                                  order=order, wavelength=wavelength, allow_off_detector=allow_off_detector,
                                  field_registration=field_registration)
         keep = exp.on_detector(trace.x, trace.y) if clip else slice(None)
@@ -283,6 +356,7 @@ class AbsoluteFlux:
             ):
                 raise ValueError(f"Unrecognized ABSFLUX type or units in {self.path}")
             self.disperser = meta["optical_element"].upper()
+            self.inflight = meta.get("filename") == gdps.ABSFLUX
             self._curves = {}
             for detector, product in roman["products"].items():
                 wavelength_nm = np.array(product["wavelength"], dtype=float)
@@ -300,7 +374,9 @@ class AbsoluteFlux:
                 # The zero-day tables give sensitivity integrated over their
                 # reference pixel's bandpass. Recover sensitivity per nm so
                 # the extracted local wavelength width sets the response.
-                per_nm = reference_response / np.gradient(wavelength_nm, edge_order=2)
+                # The 20261214 sensitivity instead takes a rate density per nm.
+                per_nm = (reference_response if self.inflight else
+                          reference_response / np.gradient(wavelength_nm, edge_order=2))
                 self._curves[_detector_number(detector)] = (wavelength_nm, per_nm)
 
     def response(self, detector, wavelength, bin_width):

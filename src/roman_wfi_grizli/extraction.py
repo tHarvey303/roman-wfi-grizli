@@ -69,8 +69,17 @@ def _sample_trace(trace, shape, sigma):
     wave, x, y = (np.asarray(v, dtype=float) for v in (trace.wavelength, trace.x, trace.y))
     if wave.ndim != 1 or wave.size < 2 or x.shape != wave.shape or y.shape != wave.shape:
         raise ValueError("trace wavelength, x and y must be matching 1D arrays of length >= 2")
-    if not np.all(np.isfinite([wave, x, y])) or not np.all(np.diff(wave) > 0):
-        raise ValueError("trace coordinates must be finite and wavelengths strictly increasing")
+    if not np.all(np.isfinite(wave)) or not np.all(np.diff(wave) > 0):
+        raise ValueError("trace wavelengths must be finite and strictly increasing")
+    # GDPS masks both coordinates beyond the distortion domain. Only trim
+    # invalid ends, never interpolate through an internal gap.
+    samples = np.flatnonzero(~(np.isnan(x) & np.isnan(y)))
+    if samples.size < 2:
+        raise ValueError("trace has fewer than two defined positions")
+    span = slice(samples[0], samples[-1] + 1)
+    wave, x, y = wave[span], x[span], y[span]
+    if not np.all(np.isfinite([x, y])):
+        raise ValueError("trace coordinates must be finite within their valid range")
     candidates = []
     for name, along, cross, size in (("x", x, y, shape[1]), ("y", y, x, shape[0])):
         delta = np.diff(along)
@@ -95,8 +104,9 @@ def _sample_trace(trace, shape, sigma):
     widths = getattr(trace, "fwhm", None)
     if sigma is None and widths is not None:
         widths = np.asarray(widths, dtype=float)
-        if widths.shape != wave.shape:
+        if widths.shape != np.shape(trace.wavelength):
             raise ValueError("trace FWHM must match trace wavelength")
+        widths = widths[span]
         good = np.isfinite(widths) & (widths > 0)
         if np.any(good):
             sigma = np.interp(wavelengths, wave[good], widths[good]) / np.sqrt(8 * np.log(2))

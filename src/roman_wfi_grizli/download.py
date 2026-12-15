@@ -6,7 +6,8 @@ from tempfile import NamedTemporaryFile
 from urllib.parse import quote, urlsplit
 from urllib.request import urlopen
 
-from .roman_trace import ABSFLUX_NAMES, REFERENCE_NAMES
+from . import gdps
+from .roman_trace import _reference_names
 
 CRDS_REFERENCES = "https://roman-crds.stsci.edu/unchecked_get/references/roman"
 
@@ -42,10 +43,25 @@ def download(url, destination, *, overwrite=False):
     return destination
 
 
-def download_references(element, directory, *, calibrate_flux=False):
-    """Get the named commissioning reference files for one Roman disperser."""
+def download_references(element, directory, *, calibrate_flux=False, optmodel=None):
+    """Stage the default reference pair or select 'gdps' or 'ctx0001'.
+
+    G150 defaults to local copies of the GDPS model and CRDS science response.
+    The ctx0001 commissioning files, including P127, are retrieved from CRDS.
+    """
     directory = Path(directory)
-    names = [REFERENCE_NAMES[element]]
-    if calibrate_flux:
-        names.append(ABSFLUX_NAMES[element])
+    model, response = _reference_names(element, optmodel)
+    names = (model, response) if calibrate_flux else (model,)
+    if model == gdps.OPTMODEL:
+        directory.mkdir(parents=True, exist_ok=True)
+        paths = tuple(directory / name for name in names)
+        for path in paths:
+            data = (Path(__file__).with_name("references") / path.name).read_bytes()
+            if path.exists():
+                if path.read_bytes() != data:
+                    raise FileExistsError(f"{path} differs from the bundled reference file.")
+            else:
+                with path.open("xb") as out:
+                    out.write(data)
+        return paths
     return tuple(download(f"{CRDS_REFERENCES}/{name}", directory / name) for name in names)

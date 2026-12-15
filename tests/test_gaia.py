@@ -88,7 +88,7 @@ class GaiaTests(TestCase):
 
     def test_plane_consensus_and_minimum(self):
         exp = frame()
-        model = gaia._bundled_model(exp.element)
+        model = gaia._bundled_model(exp.element, "ctx0001")
         xy = np.array([[100, 100], [950, 100], [550, 500], [200, 820], [870, 900], [760, 550.]])
         offsets = xy/70 + [10., -15.]
         offsets[-1] += 60

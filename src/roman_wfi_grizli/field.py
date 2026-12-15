@@ -12,10 +12,11 @@ from scipy.optimize import least_squares
 from scipy.spatial import ConvexHull
 import yaml
 
+from . import gdps
 from .gaia import _measure_candidates
 from .products import open_exposure
 from .registration import _design, read_stars
-from .roman_trace import AbsoluteFlux, _bundled_model
+from .roman_trace import AbsoluteFlux, _select_model
 
 
 @cache
@@ -95,7 +96,11 @@ class FieldRegistration:
         if (not columns.issubset(stars.colnames) or not meta.get("observation_id")
                 or meta.get("element") not in ("G150", "P127") or not isinstance(meta.get("rotation"), bool)):
             raise ValueError("Invalid field registration table or exposure metadata.")
-        if meta.get("map_sha256") != _maps()[1]:
+        self.digest = meta.get("map_sha256")
+        if self.digest == gdps.OPTMODEL_SHA256:
+            if meta["element"] != "G150" or np.any(stars["map_dx"]) or np.any(stars["map_dy"]):
+                raise ValueError("GDPS field registration cannot include a commissioning map correction.")
+        elif self.digest != _maps()[1]:
             raise ValueError("Field registration was made with a different detector map.")
         self.observation_id = meta["observation_id"]
         self.element = meta["element"]
@@ -124,26 +129,35 @@ class _DetectorMap:
     """Bind the static map and optional global registration to an open L2."""
 
     def __init__(self, exposure, model, field=None):
-        maps, self.digest = _maps()
-        mode = maps[exposure.element]
-        if exposure.context != maps["context"] or model.sha256 != mode["optmodel_sha256"]:
-            raise ValueError("Detector map requires the commissioning L2 context "
-                             f"{maps['context']} and its bundled {exposure.element} OPTMODEL.")
         self.detector = exposure.detector
         if exposure.wcs is None or not hasattr(exposure.wcs, "get_transform"):
             raise ValueError("Detector map requires an L2 detector-to-V2/V3 transform.")
-        if self.detector not in mode["detectors"]:
-            raise ValueError(f"No {exposure.element} detector map for {self.detector}.")
-        data = mode["detectors"][self.detector]
-        self.coefficients = np.asarray(data["coefficients"])
-        self.hull = ConvexHull(np.asarray(data["hull"])).equations
         self.model = model
         self.wcs = exposure.wcs
         self.field = field
-        if field is not None and (not exposure.observation_id or
-                                  exposure.observation_id != field.observation_id or
-                                  exposure.element != field.element):
-            raise ValueError("Field registration belongs to a different exposure or disperser.")
+        if model.sha256 == gdps.OPTMODEL_SHA256:
+            # The in-flight model already contains the detector distortion.
+            # Fit only the pointing residual across simultaneous SCAs.
+            self.digest = model.sha256
+            self.coefficients = self.hull = None
+        else:
+            maps, self.digest = _maps()
+            mode = maps[exposure.element]
+            if exposure.context != maps["context"] or model.sha256 != mode["optmodel_sha256"]:
+                raise ValueError("Detector map requires the commissioning L2 context "
+                                 f"{maps['context']} and its bundled {exposure.element} OPTMODEL.")
+            if self.detector not in mode["detectors"]:
+                raise ValueError(f"No {exposure.element} detector map for {self.detector}.")
+            data = mode["detectors"][self.detector]
+            self.coefficients = np.asarray(data["coefficients"])
+            self.hull = ConvexHull(np.asarray(data["hull"])).equations
+        if field is not None:
+            if field.digest != self.digest:
+                raise ValueError("Field registration belongs to a different optical model. "
+                                 "Use optmodel='ctx0001' for commissioning maps or refit the field.")
+            if (not exposure.observation_id or exposure.observation_id != field.observation_id
+                    or exposure.element != field.element):
+                raise ValueError("Field registration belongs to a different exposure or disperser.")
 
     def project(self, xy):
         return np.column_stack(self.wcs.get_transform("detector", "v2v3")(*xy.T))
@@ -151,7 +165,9 @@ class _DetectorMap:
     def offsets(self, xy):
         xy = np.asarray(xy, dtype=float)
         uv = self.project(xy)
-        correction = _projection(self.model, self.detector, xy, uv) + _design(xy) @ self.coefficients
+        correction = np.zeros_like(xy)
+        if self.coefficients is not None:
+            correction = _projection(self.model, self.detector, xy, uv) + _design(xy) @ self.coefficients
         if self.field is not None:
             correction += self.field.shift + self.field.angle * _lever(uv)
         return correction
@@ -160,7 +176,7 @@ class _DetectorMap:
         return self.offsets([[x, y]])[0]
 
     def extrapolated(self, x, y):
-        return bool(np.any(self.hull @ [x, y, 1.] > 1.e-7))
+        return self.hull is not None and bool(np.any(self.hull @ [x, y, 1.] > 1.e-7))
 
     def metadata(self):
         fit = self.field
@@ -176,6 +192,8 @@ class _DetectorMap:
 
 def _bind(exposure, model, registration):
     if str(registration) == "static":
+        if model.sha256 == gdps.OPTMODEL_SHA256:
+            raise ValueError("The static commissioning map requires optmodel='ctx0001'.")
         warnings.warn("Applying the static detector map only. The exposure pointing is uncorrected.",
                       stacklevel=3)
         return _DetectorMap(exposure, model)
@@ -184,14 +202,16 @@ def _bind(exposure, model, registration):
     return _DetectorMap(exposure, model, registration)
 
 
-def register_field(files, *, stars=None, absflux=None, catalogue=None, rotation=False):
+def register_field(files, *, stars=None, absflux=None, catalogue=None, rotation=False, optmodel=None):
     """Fit a shared shift from one or more simultaneous L2 detector files.
 
     Supply previously measured stars (CSV or table, with a file column) or
-    ABSFLUX for Gaia measurements. A local Gaia catalogue avoids any query.
+    use Gaia measurements. A local Gaia catalogue avoids any query.
     The target detector can be omitted. Never combine different dithers.
+    G150 defaults to GDPS and its bundled response, fitting pointing directly.
+    For ctx0001 supply ABSFLUX for Gaia and use the static detector map.
     """
-    if (stars is None) == (absflux is None) or (stars is not None and catalogue is not None):
+    if stars is not None and (absflux is not None or catalogue is not None):
         raise ValueError("Supply measured stars or ABSFLUX with an optional Gaia catalogue.")
     response = AbsoluteFlux(absflux) if absflux is not None else None
     if isinstance(files, (str, Path)):
@@ -209,9 +229,13 @@ def register_field(files, *, stars=None, absflux=None, catalogue=None, rotation=
             if exp.detector in detectors:
                 raise ValueError(f"Duplicate detector in field registration: {exp.detector}.")
             detectors.add(exp.detector)
-            model = _bundled_model(exp.element)
+            model = _select_model(exp.element, optmodel)
             mapping = _DetectorMap(exp, model)
             if stars is None:
+                if response is None:
+                    if model.sha256 != gdps.OPTMODEL_SHA256:
+                        raise ValueError("Supply the matching ABSFLUX file for stellar measurements.")
+                    response = AbsoluteFlux(gdps.ABSFLUX_PATH)
                 rows, good = _measure_candidates(exp, model, response, catalogue, predict=mapping.offsets)
                 if not good.any():
                     continue
@@ -219,7 +243,7 @@ def register_field(files, *, stars=None, absflux=None, catalogue=None, rotation=
                 xy = np.column_stack((rows["x"], rows["y"]))
                 shifts = np.column_stack((rows["dx"], rows["dy"]))
             else:
-                xy, shifts = read_stars(stars, exp, require_file=True, allow_empty=True)
+                xy, shifts = read_stars(stars, exp, model=model, require_file=True, allow_empty=True)
                 if not len(xy):
                     continue
                 if not exp.on_detector(*xy.T).all():
@@ -228,6 +252,7 @@ def register_field(files, *, stars=None, absflux=None, catalogue=None, rotation=
                     raise ValueError(f"Repeated stellar positions on {exp.detector}.")
             data = Table(dict(file=[exp.path.name]*len(xy), detector=[exp.detector]*len(xy),
                               x=xy[:, 0], y=xy[:, 1], dx=shifts[:, 0], dy=shifts[:, 1]))
+            data["optmodel_sha256"] = model.sha256
             if stars is None:
                 data["star"] = rows["star"]
             data["v2"], data["v3"] = mapping.project(xy).T
@@ -237,5 +262,5 @@ def register_field(files, *, stars=None, absflux=None, catalogue=None, rotation=
         raise ValueError("No field registration measurements available.")
     combined = vstack(tables)
     combined.meta.update(observation_id=identity[0], element=identity[1],
-                         map_sha256=_maps()[1], rotation=rotation)
+                         map_sha256=mapping.digest, rotation=rotation)
     return FieldRegistration(combined)

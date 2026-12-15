@@ -19,6 +19,7 @@ import numpy as np
 import roman_datamodels  # Registers Roman ASDF and GWCS tags.
 from scipy.ndimage import map_coordinates
 from scipy.signal import find_peaks
+from scipy.sparse import csr_matrix
 from scipy.special import ndtr
 
 from .line_diagnostics import BANDPASS, match_emission_lines
@@ -78,25 +79,77 @@ class Feature:
     element: str
 
 
-def stack_cutouts(hdus, spectra, wave_edges, cross_edges):
-    """Display stack of native samples on a wavelength and trace-offset grid."""
-    bins = (cross_edges, wave_edges)
-    summed = np.zeros((len(cross_edges) - 1, len(wave_edges) - 1))
-    weight = np.zeros_like(summed)
+def trace_norm(image):
+    """Keep faint structure visible without saturating the continuum ridge."""
+    pixels = image[np.isfinite(image)]
+    body, peak = np.percentile(abs(pixels), [94, 99.5]) if pixels.size else (1., 1.)
+    scale = max(peak, np.finfo(float).eps)
+    return matplotlib.colors.AsinhNorm(linear_width=max(body / 4, scale / 100), vmin=-scale, vmax=scale)
+
+
+def _wavelength_overlap(lo, hi, edges):
+    """Fraction of each display interval covered by each native wavelength bin."""
+    # The union of the two sets of edges partitions the wavelength axis
+    # into intervals that each belong to at most one bin of either grid.
+    knots = np.unique(np.concatenate((lo, hi, edges)))
+    left = knots[:-1]
+    src = np.searchsorted(lo, left, side="right") - 1
+    dst = np.searchsorted(edges, left, side="right") - 1
+    keep = (src >= 0) & (left < hi[src]) & (dst >= 0) & (dst < len(edges) - 1)
+    fraction = np.diff(knots)[keep] / np.diff(edges)[dst[keep]]
+    return csr_matrix((fraction, (dst[keep], src[keep])), shape=(len(edges) - 1, len(lo)))
+
+
+def stack_cutouts(hdus, spectra, wave_edges, cross_edges, *, return_components=False):
+    """Rectify native DN/s cutouts for display and combine independent exposures.
+
+    Each spatial sample is a one-pixel window centred on a fractional trace
+    offset. Neighbouring samples are correlated. The native FITS arrays and
+    the extracted spectra are never resampled in place.
+    """
+    centers = (np.asarray(cross_edges[:-1]) + cross_edges[1:]) / 2
+    weight = np.zeros((len(centers), len(wave_edges) - 1))
+    summed = np.zeros((2, *weight.shape))
     for i, t in enumerate(spectra, start=1):
         table = hdus["SPECTRUM", i]
         cross = "Y" if table.header["DISPAXIS"].lower() == "x" else "X"
-        offset = hdus[f"DETECTOR_{cross}", i].data - table.data[cross.lower()][None, :]
-        signal = (hdus["SCIENCE", i].data - hdus["CONTAMINATION", i].data
-                  - table.data["background"][None, :])
+        detector = hdus[f"DETECTOR_{cross}", i].data
+        signal = hdus["SCIENCE", i].data - table.data["background"][None, :]
+        model = hdus["CONTAMINATION", i].data
         rms = hdus["ERROR", i].data
-        wave = np.broadcast_to(t.wave, offset.shape)
-        good = (hdus["VALID", i].data.astype(bool) & np.isfinite(signal)
+        good = (hdus["VALID", i].data.astype(bool) & np.isfinite(signal) & np.isfinite(model)
                 & np.isfinite(rms) & (rms > 0))
-        ivar = 1 / rms[good] ** 2
-        summed += np.histogram2d(offset[good], wave[good], bins, weights=signal[good] * ivar)[0]
-        weight += np.histogram2d(offset[good], wave[good], bins, weights=ivar)[0]
-    return np.divide(summed, weight, out=np.full_like(summed, np.nan), where=weight > 0)
+
+        # Cutout rows are consecutive detector pixels. Split a unit window
+        # between the two it overlaps, even as the cutout origin steps.
+        pos = table.data[cross.lower()][None, :] - detector[0] + centers[:, None]
+        lower = np.floor(pos).astype(int)
+        frac = pos - lower
+        columns = np.arange(len(t.wave))
+        coverage, data, neighbours, variance = np.zeros((4, *pos.shape))
+        for row, overlap in ((lower, 1 - frac), (lower + 1, frac)):
+            idx = row.clip(0, len(detector) - 1), columns
+            use = (row >= 0) & (row < len(detector)) & good[idx]
+            area = np.where(use, overlap, 0.)
+            coverage += area
+            data += area * np.where(use, signal[idx], 0.)
+            neighbours += area * np.where(use, model[idx], 0.)
+            variance += (area * np.where(use, rms[idx], 0.))**2
+
+        # Use geometric weights within an exposure, so the noise of a
+        # bright pixel cannot shift the trace. Propagate squared weights
+        # on both axes before inverse-variance combining exposures.
+        projection = _wavelength_overlap(t.lo, t.hi, wave_edges)
+        covered = (projection @ coverage.T).T
+        var = (projection.power(2) @ variance.T).T
+        # A sliver next to a masked pixel must not stand in for a full pixel.
+        usable = (covered >= .5) & (var > 0)
+        norm = np.divide(covered, var, out=np.zeros_like(var), where=usable)
+        weight += covered * norm
+        summed[0] += (projection @ data.T).T * norm
+        summed[1] += (projection @ neighbours.T).T * norm
+    images = np.divide(summed, weight, out=np.full_like(summed, np.nan), where=weight > 0)
+    return images if return_components else images[0] - images[1]
 
 
 def load_product(path):
@@ -119,12 +172,11 @@ def load_product(path):
             combined = Spectrum.from_table(hdus["COMBINED"].data, calibrated, combined=True)
         else:
             combined = native[0]
-        lo = min(t.lo[0] for t in native)
-        hi = max(t.hi[-1] for t in native)
-        step = 1.8 * np.median(np.concatenate([t.hi - t.lo for t in native]))
-        wave_edges = np.linspace(lo, hi, max(2, int(np.ceil((hi - lo) / step))) + 1)
+        # Keep the 1D grid, including the prism's strongly varying bin widths.
+        wave_edges = np.r_[combined.lo, combined.hi[-1]]
         radius = min(header.get("APERHW", 5) + header.get("BGWIDTH", 5), 7)
-        cross_edges = np.arange(-radius, radius + 2) - 0.5
+        # An odd oversampling factor retains a sample exactly at zero.
+        cross_edges = np.linspace(-radius - .5, radius + .5, 5 * (2 * radius + 1) + 1)
         image = stack_cutouts(hdus, native, wave_edges, cross_edges)
     return Product(element, calibrated, sky, combined, native, image, wave_edges, cross_edges,
                    tuple(dispersion_angles), tuple(aperture_angles))
@@ -408,13 +460,10 @@ def plot_spectral_pair(fig, product, features, left, top, width, height, *, matc
     spectrum_ax.tick_params(axis="x", bottom=False, labelbottom=False)
     style_axis(spectrum_ax, grid=True)
 
-    pixels = product.image[np.isfinite(product.image)]
-    scale = np.percentile(abs(pixels), 94) if pixels.size else 1.
-    scale = max(scale, np.finfo(float).eps)
+    norm = trace_norm(product.image)
     mesh = trace_ax.pcolormesh(
         product.wave_edges/1e4, product.cross_edges, product.image, cmap=TRACE_CMAP,
-        norm=matplotlib.colors.AsinhNorm(linear_width=scale/4, vmin=-scale, vmax=scale),
-        rasterized=True,
+        norm=norm, rasterized=True,
     )
     trace_ax.axhline(0, ls=":", lw=.7, color=MARKER)
     limits = product.wave_edges[[0, -1]] / 1e4
@@ -435,7 +484,7 @@ def plot_spectral_pair(fig, product, features, left, top, width, height, *, matc
     style_axis(trace_ax)
 
     cax = panel_axes(fig, left + width + .11, bottom, .085, trace_height)
-    colorbar = fig.colorbar(mesh, cax=cax, ticks=[-scale, 0, scale], format="%.2g")
+    colorbar = fig.colorbar(mesh, cax=cax, ticks=[norm.vmin, 0, norm.vmax], format="%.2g")
     colorbar.outline.set(color=RULE, linewidth=.55)
     colorbar.ax.tick_params(labelsize=7.5, labelcolor=MUTED, color=RULE, length=2, pad=2)
     cax.set_title("DN/s", color=MUTED, fontsize=7.5, loc="left", pad=4)

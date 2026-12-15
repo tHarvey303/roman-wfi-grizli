@@ -8,5 +8,7 @@ dist/
 /references/
 /outputs/
 *.asdf
+!src/roman_wfi_grizli/references/roman_wfi_grism_absflux_0001.asdf
+!src/roman_wfi_grizli/references/roman_wfi_grism_absflux_20261214.asdf
 *.fits
 *.fits.gz

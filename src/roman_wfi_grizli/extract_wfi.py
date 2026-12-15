@@ -13,6 +13,7 @@ from astropy.io import fits
 from astropy.table import Table, vstack
 import numpy as np
 
+from . import gdps
 from .components import Component, extract_components
 from .contaminants import _search, _target_catalogue
 from .extraction import calibrate, combine, extract
@@ -20,7 +21,8 @@ from .field import _DetectorMap, _bind
 from .gaia import _measure_stars
 from .registration import fit_registration, read_stars
 from .products import dispersion_position_angle, open_exposure
-from .roman_trace import ABSFLUX_NAMES, REFERENCE_NAMES, AbsoluteFlux, OpticalModel, _check_footprint
+from .roman_trace import (ABSFLUX_NAMES, DEFAULT_MODELS, REFERENCE_NAMES,
+                          AbsoluteFlux, OpticalModel, _bundled_model, _check_footprint, _model_xy)
 
 
 RATE = "DN/s"
@@ -90,14 +92,15 @@ def parse_arguments(argv=None):
     parser.add_argument("--target-id", help="exclude this catalogue ID from first-order neighbours")
     parser.add_argument("--catalogue-padding", type=float, metavar="PIXELS",
                         help="maximum separation for --catalogue (default: half-width + background-width)")
-    parser.add_argument("--element", choices=REFERENCE_NAMES, help="element override for simulations with imaging metadata")
-    parser.add_argument("--optmodel", type=Path, help="path to the optical-model YAML")
+    parser.add_argument("--element", choices=DEFAULT_MODELS, help="element override for simulations with imaging metadata")
+    parser.add_argument("--optmodel", type=Path, help="'gdps' (G150 default), 'ctx0001' (P127 default, "
+                        "ground G150), or an optical-model YAML path")
     parser.add_argument("--reference-dir", type=Path, help="directory holding CRDS reference files")
-    parser.add_argument("--absflux", type=Path, help="apply the specified CRDS ABSFLUX response")
-    parser.add_argument("--calibrate-flux", action="store_true", help="apply the standard CRDS ABSFLUX response")
+    parser.add_argument("--absflux", type=Path, help="apply an ABSFLUX file or 'gdps' (experimental G150 scale)")
+    parser.add_argument("--calibrate-flux", action="store_true", help="apply the CRDS 0001 science flux response")
     registration = parser.add_mutually_exclusive_group()
     registration.add_argument("--registration-stars", type=Path, metavar="CSV",
-                              help="fit GWCS distortion and an affine residual from measured stellar x,y,dx,dy")
+                              help="fit stellar x,y,dx,dy residuals relative to the selected model")
     registration.add_argument("--field-registration", type=Path, action="append", metavar="ECSV",
                               help="saved register_field solution or 'static' for the map alone, once per exposure")
     registration.add_argument("--gaia", action="store_true",
@@ -176,7 +179,7 @@ def find_reference(args, name, reference_dirs=None):
     if not args.reference_dir and (crds_path := os.environ.get("CRDS_PATH")):
         cache = Path(crds_path) / "references" / "roman"
         directories[:0] = [cache / "wfi", cache]
-    if not args.reference_dir and name in REFERENCE_NAMES.values():
+    if not args.reference_dir:
         directories.append(Path(__file__).with_name("references"))
     for directory in directories:
         path = directory / name
@@ -233,7 +236,7 @@ def _registration(args, exposure, model, stars=None, index=0):
         stars = args.registration_stars
     if stars is None:
         return None
-    xy, offsets = read_stars(stars, exposure, require_file=len(args.exposure) > 1)
+    xy, offsets = read_stars(stars, exposure, model=model, require_file=len(args.exposure) > 1)
     fit = fit_registration(model, exposure.detector, exposure.wcs, xy, offsets)
     rms = fit.loo_rms
     summary = (f"{exposure.path.name}: {len(xy)} stars, leave-one-out RMS "
@@ -246,7 +249,7 @@ def _registration(args, exposure, model, stars=None, index=0):
     return fit
 
 
-def _source_trace(exposure, model, xy, offset, registration):
+def _source_trace(exposure, model, xy, offset, registration, sky=None):
     x, y = xy
     info = {"X_DIRECT": x, "Y_DIRECT": y}
     if registration is not None:
@@ -256,14 +259,15 @@ def _source_trace(exposure, model, xy, offset, registration):
         if isinstance(registration, _DetectorMap):
             info.update(registration.metadata())
         else:
-            info.update(REGMETH="GWCS", REGNSTAR=len(registration.xy), REGNEAR=registration.nearest(x, y),
+            method = "AFFINE" if getattr(model, "distortion", None) is not None else "GWCS"
+            info.update(REGMETH=method, REGNSTAR=len(registration.xy), REGNEAR=registration.nearest(x, y),
                         REGRMSX=registration.loo_rms[0], REGRMSY=registration.loo_rms[1],
                         PLANRMSX=registration.plane_rms[0], PLANRMSY=registration.plane_rms[1])
     dx, dy = offset
     if not np.all(np.isfinite([dx, dy])):
         raise ValueError("Trace offsets must be finite.")
     info.update(TRACE_DX=dx, TRACE_DY=dy)
-    trace = model.trace(exposure.detector, x, y)
+    trace = model.trace(exposure.detector, *_model_xy(exposure, model, xy, sky))
     if dx or dy:
         trace = replace(trace, x=trace.x + dx, y=trace.y + dy)
     return trace, info
@@ -288,7 +292,7 @@ def append_combined(output, results):
         output.append(table)
 
 
-def _paths(args, element, sources, reference, flux_path):
+def _paths(args, element, sources, reference, flux_path, registration_path=None):
     if args.components:
         outputs = {key: args.output / f"{element.lower()}_{key}.fits"
                    for key in [*sources, "component_covariance"]}
@@ -296,7 +300,8 @@ def _paths(args, element, sources, reference, flux_path):
         outputs = {None: args.output}
     inputs = [*args.exposure, *(args.field_registration or ()),
               *(args.contamination or ()), *(args.neighbor_profile or ()),
-              reference, flux_path, args.registration_stars, args.gaia_catalogue, args.components, args.catalogue]
+              reference, flux_path, registration_path, args.registration_stars, args.gaia_catalogue,
+              args.components, args.catalogue]
     protected = {p.resolve() for p in inputs if p is not None}
     planned = list(outputs.values())
     if args.save_registration_stars:
@@ -360,29 +365,49 @@ def run(args, *, reference_dirs=None, full_paths=False):
             header["REGFILE"] = filename(args.save_registration_stars)
 
     measured = []
-    model = absflux = response = flux_path = None
+    model = absflux = response = None
     covariance = fits.HDUList([fits.PrimaryHDU()])
     for i, path in enumerate(args.exposure):
         with open_exposure(path, element=args.element) as exposure:
             if model is None:
                 element = exposure.element
-                reference = args.optmodel or find_reference(args, REFERENCE_NAMES[element], reference_dirs)
-                model = OpticalModel(reference)
+                selection = str(args.optmodel or DEFAULT_MODELS[element])
+                if selection == "gdps":
+                    model = _bundled_model(element, selection)
+                    reference = model.path
+                else:
+                    reference = (find_reference(args, REFERENCE_NAMES[element], reference_dirs)
+                                 if selection == "ctx0001" else args.optmodel)
+                    model = OpticalModel(reference)
                 expected = {"G150": "GRISM", "P127": "PRISM"}[element]
                 if model.disperser.upper() != expected:
                     raise ValueError(f"The optical model is for {model.disperser}, exposure is {element}.")
                 header.update(DISPERSE=element, OPTMODEL=filename(reference))
-                if args.absflux or args.calibrate_flux or automatic:
-                    flux_path = args.absflux or find_reference(args, ABSFLUX_NAMES[element], reference_dirs)
-                    response = AbsoluteFlux(flux_path)
-                    if response.disperser != expected:
-                        raise ValueError(f"The ABSFLUX reference is for {response.disperser}, exposure is {element}.")
-                    if automatic:
-                        header["REGRESP"] = filename(flux_path)
-                    if args.absflux or args.calibrate_flux:
-                        absflux = response
-                        header["ABSFLUX"] = filename(flux_path)
-                paths = _paths(args, element, sources, reference, flux_path)
+                if hasattr(model, "sha256"):
+                    header["OPTSHA"] = model.sha256
+                inflight = getattr(model, "sha256", None) == gdps.OPTMODEL_SHA256
+                flux_path = registration_path = None
+                if args.absflux or args.calibrate_flux:
+                    if str(args.absflux) == "gdps":
+                        flux_path = gdps.ABSFLUX_PATH
+                    else:
+                        flux_path = args.absflux or find_reference(args, ABSFLUX_NAMES[element], reference_dirs)
+                    absflux = AbsoluteFlux(flux_path)
+                    if absflux.disperser != expected:
+                        raise ValueError(f"The ABSFLUX reference is for {absflux.disperser}, exposure is {element}.")
+                    header["ABSFLUX"] = filename(flux_path)
+                    if absflux.inflight:
+                        warnings.warn("The G150 20261214 response gave ~16 times the prism continuum in "
+                                      "the quasar check. Its absolute flux scale is unverified.", stacklevel=2)
+                        header["FLUXWARN"] = "Unverified 20261214 absolute flux scale"
+                if automatic:
+                    # The empirical edge corrections use the GDPS response
+                    # shape. Its absolute normalization cancels in registration.
+                    registration_path = (gdps.ABSFLUX_PATH if inflight else
+                                         flux_path or find_reference(args, ABSFLUX_NAMES[element], reference_dirs))
+                    response = absflux if registration_path == flux_path else AbsoluteFlux(registration_path)
+                    header["REGRESP"] = filename(registration_path)
+                paths = _paths(args, element, sources, reference, flux_path, registration_path)
                 outputs = {}
                 for name, (sky, profile) in sources.items():
                     primary = fits.PrimaryHDU(header=header.copy())
@@ -408,7 +433,7 @@ def run(args, *, reference_dirs=None, full_paths=False):
             for name, (sky, profile) in sources.items():
                 xy = (exposure.detector_position(sky, allow_off_detector=True) if sky is not None
                       else exposure.check_position(args.xy[i], allow_off_detector=True))
-                trace, info = _source_trace(exposure, model, xy, offset, fit)
+                trace, info = _source_trace(exposure, model, xy, offset, fit, sky)
                 if args.field_registration:
                     info["REGFILE"] = filename(args.field_registration[i])
                 _check_footprint(exposure, *xy, trace)

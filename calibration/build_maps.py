@@ -45,7 +45,7 @@ def measure(data, references, catalogue, *, validation=False):
     gaia = Table.read(catalogue)
     result = []
     for mode, visit, element in [("G150", 4, "grism"), ("P127", 1, "prism")]:
-        model = _bundled_model(mode)
+        model = _bundled_model(mode, "ctx0001")
         response = AbsoluteFlux(references / ABSFLUX_NAMES[mode])
         if validation:
             numbers = (18, 33, 38, 43) if mode == "G150" else range(1, 13)
@@ -77,7 +77,7 @@ def build(rows):
     """Jointly fit detector planes and exposure translations with zero mean."""
     maps = {"context": CONTEXT}
     for mode in ABSFLUX_NAMES:
-        model = _bundled_model(mode)
+        model = _bundled_model(mode, "ctx0001")
         s = select(rows[rows["mode"] == mode], model)
         # Roman filenames share the visit ID and exposure number across SCAs.
         ids = np.array([name.rsplit("_", 3)[0] for name in s["file"]])

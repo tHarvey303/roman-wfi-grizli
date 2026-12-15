@@ -2,13 +2,12 @@
 
 import numpy as np
 from matplotlib import colormaps
-from matplotlib.colors import AsinhNorm
 from matplotlib.figure import Figure
 from matplotlib.ticker import MaxNLocator
 
 from roman_wfi_grizli.products import open_exposure
 from roman_wfi_grizli.quicklook import (
-    FLUX_LABEL, TRACE_CMAP, load_product, nominal_view, set_display_limits,
+    FLUX_LABEL, TRACE_CMAP, load_product, nominal_view, set_display_limits, trace_norm,
 )
 
 
@@ -74,9 +73,8 @@ def plot_comparison(spectrum, joint):
     before, after = [nominal_view(load_product(p)) for p in (spectrum, joint)]
     fig = Figure(figsize=(12, 5), layout="constrained")
     flux, first, second = fig.subplots(3, 1, sharex=True, height_ratios=(2, 1, 1))
-    samples = np.abs(before.image[np.isfinite(before.image)])
-    scale = max(1e-8, np.percentile(samples, 94)) if samples.size else 1.
-    norm = AsinhNorm(linear_width=scale/4, vmin=-scale, vmax=scale)
+    norm = trace_norm(before.image)
+    scale = norm.vmax
     values = []
     for product, label, color, ax in (
         (before, "Target alone", "#c36123", first),

@@ -64,6 +64,9 @@ class Exposure:
     context: str | None
     obstime: object | None = None
     observation_id: str | None = None
+    pointing: dict | None = None
+    va_scale: float | None = None
+    cal_version: str | None = None
 
     def detector_position(self, sky, *, allow_off_detector=False):
         """Project one ICRS coordinate onto this exposure's undispersed frame."""
@@ -124,4 +127,6 @@ def open_exposure(path, *, element=None, lazy=False):
             meta.get("ref_file", {}).get("crds", {}).get("context"),
             timing.get("mid_time", timing.get("start_time")),
             meta.get("observation", {}).get("observation_id"),
+            meta.get("pointing"), meta.get("velocity_aberration", {}).get("scale_factor"),
+            meta.get("calibration_software_version"),
         )

@@ -14,7 +14,7 @@ from roman_wfi_grizli.roman_trace import _bundled_model
 
 def validate(stars, mode):
     mode_map = _maps()[0][mode]
-    model = _bundled_model(mode)
+    model = _bundled_model(mode, "ctx0001")
     sample = stars[stars["mode"] == mode].copy()
     ids = np.array([s.rsplit("_", 3)[0] for s in sample["file"]])
     if set(mode_map["exposures"]) & set(ids):

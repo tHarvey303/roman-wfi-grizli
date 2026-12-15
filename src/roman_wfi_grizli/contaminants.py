@@ -8,7 +8,7 @@ from astropy.table import Table
 
 from .extraction import _sample_trace
 from .products import open_exposure
-from .roman_trace import Trace, _bundled_model, _target_trace
+from .roman_trace import Trace, _model_xy, _select_model, _target_trace
 
 
 def _read_catalogue(catalogue):
@@ -73,10 +73,11 @@ def _candidates(exp, model, xy, orders, target, padding, offsets):
         px = probe.x + offsets[:, 0, None]
         py = probe.y + offsets[:, 1, None]
         # Include a pixel of slack for curvature between probe samples.
-        possible = ((px.max(axis=1) >= x.min() - padding - 1) &
-                    (px.min(axis=1) <= x.max() + padding + 1) &
-                    (py.max(axis=1) >= rows.min() + .5) &
-                    (py.min(axis=1) <= rows.max() - .5))
+        # Distant GDPS samples can fall beyond the calibrated SCA margin.
+        possible = ((np.nanmax(px, axis=1, initial=-np.inf) >= x.min() - padding - 1) &
+                    (np.nanmin(px, axis=1, initial=np.inf) <= x.max() + padding + 1) &
+                    (np.nanmax(py, axis=1, initial=-np.inf) >= rows.min() + .5) &
+                    (np.nanmin(py, axis=1, initial=np.inf) <= rows.max() - .5))
         for i in np.flatnonzero(possible):
             yield i, order
 
@@ -104,14 +105,20 @@ def _search(exp, model, target, catalogue, *, orders=None, padding=10, fit=None,
                              (xy[:, 1] >= -ny) & (xy[:, 1] < 2*ny))
         if not len(idx):
             continue
+        sky = (chunk["ra"][idx], chunk["dec"][idx])
+        positions = np.column_stack(_model_xy(exp, model, xy[idx].T, sky))
+        valid = np.isfinite(positions).all(axis=1)
+        if not valid.any():
+            continue
+        idx, positions = idx[valid], positions[valid]
         xy = xy[idx]
         shifts = fit.offsets(xy) if fit else np.broadcast_to(offset, xy.shape)
-        for i, order in _candidates(exp, model, xy, orders, native, padding, shifts):
+        for i, order in _candidates(exp, model, positions, orders, native, padding, shifts):
             index = start + idx[i]
             row = catalogue[index]
             if order == 1 and row["is_target"]:
                 continue
-            t = model.trace(exp.detector, *xy[i], order=order)
+            t = model.trace(exp.detector, *positions[i], order=order)
             shifted = Trace(t.wavelength, t.x + shifts[i, 0], t.y + shifts[i, 1])
             source = _native_rows(shifted, exp.science.shape)
             for interval in _intervals(native, source, padding):
@@ -142,13 +149,14 @@ def _target_catalogue(catalogue, ra, dec, target_id=None):
     return table
 
 
-def find_contaminants(filename, ra, dec, catalogue, *, orders=None, padding=10,
+def find_contaminants(filename, ra, dec, catalogue, *, orders=None, padding=10, optmodel=None,
                       registration_stars=None, field_registration=None, target_id=None):
     """Return one Astropy table row per contiguous overlap with a first-order trace.
 
     The catalogue accepts a table or CSV with ra, dec in degrees and optional
     id/name. Padding is the maximum centre separation in pixels at the same
     detector row. By default search G150 orders 0, 1 and 2 or P127 order 1.
+    G150 defaults to GDPS. Select optmodel="ctx0001" for ground offsets.
     The target's own first order is excluded by position or explicit target_id.
     Both wavelength intervals are in Å. This is a geometry test, independent of
     brightness, data quality and response. Registration transfers first-order
@@ -156,7 +164,7 @@ def find_contaminants(filename, ra, dec, catalogue, *, orders=None, padding=10,
     """
     table = _target_catalogue(catalogue, ra, dec, target_id)
     with open_exposure(filename, lazy=True) as exp:
-        model = _bundled_model(exp.element)
+        model = _select_model(exp.element, optmodel)
         target, fit = _target_trace(exp, model, ra, dec, registration_stars,
                                     field_registration=field_registration)
         matches, _ = _search(exp, model, target, table, orders=orders, padding=padding, fit=fit)

@@ -4,6 +4,8 @@ Extract a 1D spectrum and its 2D trace at a known position in Roman WFI grism (G
 
 **G150 defaults to the in-flight GDPS optical model.** P127 uses the commissioning model. [Run the example](#in-flight-g150-model) · [See the validation and residual tilt](calibration/GDPS.md)
 
+**Bright arcs crossing a grism spectrum?** [Fit and subtract stellar cross orders](#model-bright-star-cross-orders) in each G150 exposure.
+
 ## Workshop demos
 
 **New to slitless spectroscopy?** Start with [Your first Roman spectrum](first_spectrum.ipynb). Follow one sky position from a MAST search through stellar registration to a 2D trace and 1D spectrum. Then fit a bright neighbour and check which part of the spectrum changes. The example uses one G150 exposure (about 215 MB) and a small Gaia DR3 catalogue. Replace one cell to try your own G150 or P127 file.
@@ -193,6 +195,68 @@ roman-wfi-quicklook outputs/g150.fits outputs/p127.fits -o outputs/quicklook.png
 - **Quicklook.** The 2D strip uses the 1D wavelength grid, including the variable prism bin widths. Every 0.2 pixel across the trace it displays a one-pixel window weighted by fractional overlap. Wavelength bins also use fractional overlap. A window needs at least half its area covered by valid data. Exposures combine with propagated inverse-variance weights. Adjacent display samples are correlated. The science extraction and FITS cutouts retain native pixels. Use `--image F146 path/to/mosaic.asdf` or a celestial WCS FITS image for a cutout, `--feature` to select a zoom center in µm, and `--redshift` to mark candidate lines at a known redshift. The compass gives the blue-to-red dispersion direction in degrees east of north.
 
 Run either command with `--help` for aperture, masking, and display options.
+
+## Model bright-star cross orders
+
+Predict the broad waves around bright stars from Gaia colours, optional 2MASS photometry and the G150 optical model. The correction runs separately for each L2 exposure. The original ASDF, trace calibration and stellar registration stay unchanged.
+
+For stars brighter than about H = 8.7 the photometric model also predicts extended light above and below the bows. The inner wings have separate left and right profiles that depend on stellar colour and field position. See the [new 30-frame comparison](calibration/CROSS_SHAPE.md), [six examples](examples/cross_orders/shape.jpg) and [spectral recovery tests](calibration/CROSS_SCIENCE.md). Strong residuals can remain near the stellar spectrum and along sharp fronts.
+
+![WFI01 and three details showing the original rates, revised model, previous residual and revised residual](examples/cross_orders/wfi01_fronts.png)
+
+The [earlier halo and front validation](calibration/CROSS_FRONTS.md) compares [10 detectors from a new pointing](examples/cross_orders/heldout_1033.jpg), [8 frames from repeat fields](examples/cross_orders/heldout_1061.jpg) and [9 examples of light from off-detector stars](examples/cross_orders/heldout_halos.jpg).
+
+Run this example with the [program 1033 L2 file](https://stpubdata.s3.amazonaws.com/roman/public/1033/L2/r0103303001001005001_0003_wfi01_grism_cal.asdf) in `data/`. The small [Gaia DR4 and 2MASS catalogue](examples/cross_orders/gaia_dr4.csv) includes the upper-right parent star 527 pixels above the detector and the source of the lower glow about 1,765 pixels below it.
+
+```bash
+roman-wfi-cross-orders data/r0103303001001005001_0003_wfi01_grism_cal.asdf \
+  --gaia-catalogue examples/cross_orders/gaia_dr4.csv --method hybrid \
+  --preview -o outputs/cross_orders
+```
+
+| `--method` | How the light is estimated |
+|---|---|
+| `auto` (default) | Uses `hybrid` when stellar colours or infrared photometry are available, otherwise `empirical` |
+| `predict` | Predicts bows, order-two halos and extended wings from the catalogue and pointing |
+| `hybrid` | Fits alignment and brightness, refines sharp fronts using nearby columns and corrects diffuse residuals around bright stars |
+| `empirical` | Fits the [original template](calibration/CROSS_ORDERS.md) directly, using Gaia only for positions and selection |
+
+For another field, use `--gaia` for a Gaia DR3 query and optionally add `--twomass` for an IRSA query. For offline use, supply a [Gaia table](#measure-stars-from-gaia-dr3) covering at least 0.28° around each detector centre. Include `bp_rp` or both Gaia BP and RP magnitudes. Add pre-matched 2MASS Vega magnitudes `j_m,h_m,k_m` or pass a separate point-source table via `--twomass-catalogue`. Two infrared bands suffice without a Gaia colour. Check `sed_source` for skipped or Gaia-only stars. Pass multiple ASDF files for one FITS per exposure. The default search uses G < 14. Change it with `--max-mag`.
+
+The primary FITS image is the contamination in DN/s. `CLEAN` contains the original rate minus that model, `VALID` flags pixels eligible for fitting and `STARS` lists the stars and diagnostics. Check `used_wide` for the bright-star extension and `pm_missing` for G < 12 stars retained at catalogue positions when proper motion is unavailable. In hybrid mode `PREDICT` holds the independent catalogue prediction. To extract from the original L2 file, pass its model once via `--contamination`. Repeat the option in exposure order for multiple inputs.
+
+```bash
+roman-wfi-extract data/r0103303001001005001_0003_wfi01_grism_cal.asdf \
+  --sky RA_DEG DEC_DEG \
+  --contamination outputs/cross_orders/r0103303001001005001_0003_wfi01_grism_cal_cross_orders.fits \
+  -o outputs/spectrum.fits
+```
+
+For science extraction, add `--protect RA_DEG DEC_DEG --protect-radius 8` to the **cross-order command** before passing its model to the extractor. Repeat `--protect` for several targets. These coordinates are in degrees at the exposure epoch. Protection follows the in-flight G150 first order, including both ends, with no registration offset or proper-motion correction. All requested traces must intersect each input detector. Use a custom `--mask` for registered traces, uncertain positions or extended sources. Both exclusions apply when supplied together.
+
+The optional `--background` estimates the absolute sky from the corrected exposure and writes a separate `SKY` image. The primary contamination model and `CLEAN` are unchanged. Use `CLEAN - SKY` for a sky-subtracted view. This step can absorb real diffuse light and uses the detector pixels even with `--method predict`.
+
+If repeated sloping ridges remain near a dominant star, try `--residual-star SOURCE_ID` in a separate output directory. Use the **bright contaminating star's** identifier from `STARS`, with `used_inner` true. This experimental option fits one star in adaptive hybrid mode. Protect the science target and compare the spectrum with the standard fit. In Python the equivalent is `residual_star="2161688071217418240"` for program 1033 WFI08. See the [ridge comparisons and limitations](calibration/CROSS_SHAPE.md#recurring-ridges).
+
+In Python, `result.model` can go directly into the low-level extractor's `contamination` argument. `result.cleaned` already includes the subtraction.
+
+```python
+from roman_wfi_grizli import model_cross_orders
+
+result = model_cross_orders(
+    "data/r0103303001001005001_0003_wfi01_grism_cal.asdf",
+    catalogue="examples/cross_orders/gaia_dr4.csv",
+    method="hybrid",
+    background=True,
+)
+print(result.stars[result.used]["star", "g_mag", "sed_source", "used0", "used1", "used2"])
+correction = result.model - result.prediction
+sky_subtracted = result.cleaned - result.sky
+```
+
+`used2` marks diffuse light anchored on order two. A star can contribute even when both `used0` and `used1` are false. `used_inner` marks the signed inner-wing calibration. See the [spectral model](calibration/CROSS_RESPONSE.md) and [halo and front correction](calibration/CROSS_FRONTS.md).
+
+**Check the residual near your target.** The adaptive fit can absorb extended emission and perturb narrow spectra near bright fronts. In Python pass `protect=[(ra_deg, dec_deg)]`, `protect_radius=8.` or a boolean `mask=`. Core masks limit flux loss. Wider masks can leave larger residuals across sharp fronts. In hybrid mode `--fixed-shape` or `adaptive=False` skips local refinement while retaining alignment and gain fits. Keep the L2 DQ and ERR arrays. The fit does not recover saturated pixels or propagate model uncertainty.
 
 ## Stellar registration
 

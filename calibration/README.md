@@ -2,6 +2,8 @@
 
 For the default in-flight G150 model, see [GDPS validation](GDPS.md). Use `optmodel="ctx0001"` or `--optmodel ctx0001` for the older G150 detector maps below.
 
+For G150 bright-star subtraction, start with the [inner wings and diffuse background](CROSS_SHAPE.md), [science checks](CROSS_SCIENCE.md) and [additional fields](CROSS_FIELDS.md). Earlier calibrations cover the [wide wings](CROSS_BRIGHT.md), [halo and front correction](CROSS_FRONTS.md), [stellar spectral response](CROSS_RESPONSE.md) and [original empirical template](CROSS_ORDERS.md).
+
 For P127, see the [proposed per-detector quadratic corrections](PRISM_QUADRATIC.md) and the [original SCA1 affine test](PRISM_SCA1.md). Both experiments leave the package defaults unchanged.
 
 These are empirical corrections for the first-order traces from `roman_wfi_*_optmodel_ctx0001.yaml` on RomanCal 1.2.0 data in `roman_0104.pmap`. The two modes have separate fits. The map is opt-in. The [package README](../README.md#register-a-field-using-other-detectors) shows how to use it.

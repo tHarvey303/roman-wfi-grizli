@@ -24,6 +24,7 @@ _COLUMNS = ("source_id", "ra", "dec", "pmra", "pmdec", "ref_epoch", "phot_g_mean
 # Use the commissioning stellar mask for matching, independently of the
 # (typically stricter) DQ mask applied to the science extraction.
 _STELLAR_BAD_BITS = 515
+_STATIC_MAG = 12.  # Retain bright two-parameter solutions for broad light only.
 
 
 def _footprint(exposure):
@@ -39,11 +40,16 @@ def _footprint(exposure):
     return sky[0], radius
 
 
-def _query_gaia(center, radius):
-    query = (f"SELECT TOP 2000 {','.join(_COLUMNS)} FROM gaiadr3.gaia_source "
+def _query_gaia(center, radius, *, max_mag=18, max_ruwe=1.4, photometry=False):
+    quality = "" if max_ruwe is None else f"AND ruwe < {max_ruwe:g} "
+    motion = "pmra IS NOT NULL AND pmdec IS NOT NULL"
+    if photometry:
+        motion = f"({motion}) OR phot_g_mean_mag < {_STATIC_MAG:g}"
+    fields = _COLUMNS + (("bp_rp",) if photometry else ())
+    query = (f"SELECT TOP 2000 {','.join(fields)} FROM gaiadr3.gaia_source "
              f"WHERE 1=CONTAINS(POINT('ICRS',ra,dec),CIRCLE('ICRS',{center.ra.deg:.8f},"
-             f"{center.dec.deg:.8f},{radius:.8f})) AND phot_g_mean_mag < 18 "
-             "AND ruwe < 1.4 AND pmra IS NOT NULL AND pmdec IS NOT NULL ORDER BY phot_g_mean_mag")
+             f"{center.dec.deg:.8f},{radius:.8f})) AND phot_g_mean_mag < {max_mag:g} "
+             f"{quality}AND ({motion}) ORDER BY phot_g_mean_mag")
     params = urlencode(dict(REQUEST="doQuery", LANG="ADQL", FORMAT="csv", QUERY=query))
     try:
         with urlopen(f"{_TAP}?{params}", timeout=60) as response:
@@ -55,27 +61,39 @@ def _query_gaia(center, radius):
         raise OSError(f"Gaia DR3 query failed ({exc}). Supply a local Gaia catalogue or measured stars.") from exc
 
 
-def _candidates(exposure, catalogue):
+def _candidates(exposure, catalogue, *, max_mag=18, max_ruwe=1.4, margin=0, limit=48,
+                photometry=False, twomass=None):
     if exposure.wcs is None or exposure.obstime is None:
         raise ValueError("Gaia registration requires the L2 GWCS and exposure time.")
     center, radius = _footprint(exposure)
+    # Broad grism cross orders can reach a different detector from the star.
+    # Enclose the extra corners with a conservative WFI pixel scale.
+    radius += np.sqrt(2.) * margin * .12 / 3600.
     epoch = Time(exposure.obstime).jyear
     if catalogue is None:
-        table = _query_gaia(center, radius)
+        table = _query_gaia(center, radius, max_mag=max_mag, max_ruwe=max_ruwe, photometry=photometry)
     elif isinstance(catalogue, Table):
         table = catalogue
     else:
         table = Table.read(catalogue)
     columns = {key.lower(): key for key in table.colnames}
-    missing = set(_COLUMNS) - columns.keys()
+    required = _COLUMNS[:-1] if max_ruwe is None else _COLUMNS
+    missing = set(required) - columns.keys()
     if missing:
         raise ValueError(f"Missing Gaia columns: {', '.join(sorted(missing))}")
     ids = np.asarray(table[columns["source_id"]], dtype=str)
     numeric = np.ma.column_stack([np.ma.asarray(table[columns[k]], dtype=float)
-                                  for k in _COLUMNS[1:]]).filled(np.nan)
-    ra, dec, pmra, pmdec, ref, mag, ruwe = numeric.T
+                                  for k in required[1:]]).filled(np.nan)
+    ra, dec, pmra, pmdec, ref, mag = numeric.T[:6]
+    if photometry:
+        # A missing motion should not erase a bright star's entire cross
+        # order. Keep the catalogue epoch and flag the position in STARS.
+        static = (mag < _STATIC_MAG) & ~(np.isfinite(pmra) & np.isfinite(pmdec))
+        pmra[static] = pmdec[static] = 0.
     valid = (np.isfinite(numeric).all(axis=1) & (abs(dec) <= 90) & (ra >= 0) & (ra < 360)
-             & (mag < 18) & (ruwe < 1.4) & ~np.ma.getmaskarray(table[columns["source_id"]]))
+             & (mag < max_mag) & ~np.ma.getmaskarray(table[columns["source_id"]]))
+    if max_ruwe is not None:
+        valid &= numeric[:, -1] < max_ruwe
     idx = np.flatnonzero(valid)
     stars = SkyCoord(ra[idx], dec[idx], unit="deg")
     inside = center.separation(stars).deg <= radius
@@ -88,12 +106,32 @@ def _candidates(exposure, catalogue):
     moved = stars[inside].spherical_offsets_by(pmra[idx] * dt * u.mas, pmdec[idx] * dt * u.mas)
     x, y = exposure.wcs.invert(moved.ra.deg, moved.dec.deg, with_bounding_box=False)
     selected = exposure.on_detector(x, y)
+    if margin:
+        ny, nx = exposure.science.shape
+        selected = ((x >= -.5-margin) & (x < nx-.5+margin) & (y >= -.5-margin) & (y < ny-.5+margin))
     result = Table(dict(star=ids[idx], x=x, y=y, ra=moved.ra.deg, dec=moved.dec.deg,
-                        g_mag=mag[idx], epoch=np.full(len(idx), epoch)))[selected]
+                        g_mag=mag[idx], epoch=np.full(len(idx), epoch)))
+    if photometry:
+        from .cross_order_sed import _column, match_twomass, query_twomass
+
+        result["pm_missing"] = static[idx]
+        result["epoch"] = np.where(static[idx], ref[idx], epoch)
+        bp_rp = _column(table, "bp_rp")
+        derived = _column(table, "phot_bp_mean_mag") - _column(table, "phot_rp_mean_mag")
+        result["bp_rp"] = np.where(np.isfinite(bp_rp), bp_rp, derived)[idx]
+        if twomass is not None:
+            if twomass is True:
+                twomass = query_twomass(center, radius)
+            dt = 2000. - ref[idx]
+            old = stars[inside].spherical_offsets_by(pmra[idx] * dt * u.mas, pmdec[idx] * dt * u.mas)
+            jhk = match_twomass(old, twomass)
+        for i, key in enumerate(("j_m", "h_m", "k_m")):
+            result[key] = jhk[:, i] if twomass is not None else _column(table, key)[idx]
+    result = result[selected]
     result.sort("g_mag")
     if len(set(result["star"])) != len(result):
         raise ValueError("Duplicate Gaia source_id in the detector footprint.")
-    return result[:48]
+    return result[:limit]
 
 
 def _edge(exposure, ty, tx, dx, dy, expected, direction, radius):

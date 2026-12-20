@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Roman WFI · G150 bright stars</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0 auto;padding:2vw 3vw;background:#f6f7fa;color:#17263d;font:16px/1.53 system-ui,sans-serif;max-width:1730px}
+header,nav,.row{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:.65rem}
+header{border-bottom:1px solid #bac9d6;padding-bottom:.9rem}
+h1,h2,p{margin:0 0 .6rem}h1{font-size:clamp(23px,2.1vw,38px);letter-spacing:-.03em}h2{font-size:1.35rem}
+a{color:#095a81;text-underline-offset:.2em}
+nav{font-size:.92em;justify-content:flex-start;column-gap:1.25rem}
+small{font-size:.79rem;letter-spacing:.08em;color:#435b72;font-weight:650}
+main{display:grid;grid-template-columns:minmax(0,1.58fr) minmax(330px,1fr);gap:2.5vw;align-items:start;margin:1.25rem 0 2.4rem}
+button,select{border-radius:5px;border:1px solid #aebfce;background:white;color:inherit;padding:.42rem .6rem;font:inherit;max-width:100%}
+button{cursor:pointer}button:hover{background:#e8f4fc}select{min-width:0}#choose{flex:1}
+#view{margin-top:.7rem;position:relative;cursor:ew-resize;touch-action:pan-y;aspect-ratio:1;background:#283a50}
+#view img{width:100%;height:100%;position:absolute;inset:0;pointer-events:none}
+#split{position:absolute;height:100%;width:2px;box-shadow:0 0 4px #0f1825;background:white}
+#range{width:100%;accent-color:#126587;cursor:ew-resize}
+table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums;margin:1.25rem 0 .7rem}
+th,td{text-align:left;padding:.52rem .24rem;border-bottom:1px solid #d5dfe6}td:last-child,th:last-child{text-align:right}
+#file{overflow-wrap:anywhere;font:13px/1.45 monospace;color:#41536a}
+.callout{border-left:3px solid #137799;padding:.1rem 1rem;margin:1.4rem 0}
+#page{width:100%;display:block}
+.muted{color:#43586d;font-size:.92rem}
+aside nav{margin:.85rem 0 1.4rem}
+@media(max-width:890px){main{grid-template-columns:minmax(0,1fr)}body{font-size:14px}header{margin-top:.8rem}#choose{width:100%;flex:auto;order:-1}}
+</style>
+<header><div><small>ROMAN WFI &nbsp; / &nbsp; COMMISSIONING</small><h1>Bright stars in the G150 grism</h1></div>
+<nav><a href="shape.pdf">All 30 comparisons · PDF</a><a href="shape.jpg">Six reported frames</a>
+<a href="structure.png">Stack of 12 stars</a><a href="cross_shape_metrics.csv">Measurements · CSV</a></nav></header>
+<main><div>
+<div class="row"><button id="prev" aria-label="Previous exposure">←</button><select id="choose" aria-label="Exposure"><!--OPTIONS--></select>
+<button id="next" aria-label="Next exposure">→</button></div>
+<div id="view"><img id="right" alt="Right hand image"><img id="left" alt="Left hand image"><div id="split"></div></div>
+<input type="range" min="0" max="1000" value="500" id="range" aria-label="Move comparison divider">
+<div class="row"><select id="before" aria-label="Left image"></select><button id="swap">Swap</button><select id="after" aria-label="Right image"></select></div>
+</div>
+<aside>
+<small id="sample"></small><h2 id="tag"></h2><p id="file"></p>
+<nav><a id="open">Full comparison</a><a id="fits">Standard FITS</a><a id="ridgefile">Ridge fit · FITS</a></nav>
+<p class="muted" id="extra"></p>
+<p>Drag the divider or use the slider to compare the same pixels. Change either image below the detector. Select the numbered exposure above it to switch stars.</p>
+<p class="muted">All images share the same asinh stretch from −0.28 to +2.10 DN/s. Dark blue marks excluded data. Detector Y increases upwards. Each displayed sample covers 4 × 4 native pixels.</p>
+<table><thead><tr><th>Hidden columns</th><th>Previous → new</th><th>Ridge</th></tr></thead>
+<tbody><tr><td>Near axis · 18–60 px</td><td id="axis"></td><td id="axisR"></td></tr>
+<tr><td>Inner · 60–170 px</td><td id="center"></td><td id="centerR"></td></tr>
+<tr><td>Outer · 170–700 px</td><td id="outer"></td><td id="outerR"></td></tr>
+<tr><td>Full · 60–700 px</td><td id="total"></td><td id="totalR"></td></tr>
+<tr><td>Sharp front</td><td id="front"></td><td id="frontR"></td></tr>
+<tr><td>Trough depth</td><td id="trough"></td><td id="troughR"></td></tr></tbody></table>
+<p class="muted">Lower is better. The first four rows show the 90th percentile of absolute residuals in DN/s per pixel. The full region extends farther along the dispersion direction. The front uses the 95th percentile of absolute differences 24 pixels apart along Y. Trough depth is the absolute second percentile of the offset from two neighbouring samples. Scores use one common sky level and exclude eight columns out of every 64 from all fits. The pictures show the full fits.</p>
+<div class="callout"><b>Check the spectrum before using the correction.</b> Thin rays and deep troughs remain near bright stars. Protect the science trace during fitting. The optional sky can absorb real diffuse emission.</div>
+<p class="muted">Frames 01–06 were used for development. Frames 07–18 are separate stars in program 1048. Frames 19–30 include repeat placements. The full detector comparisons below show the sky subtraction separately.</p>
+</aside></main>
+<h2>Full frame and two details</h2>
+<a id="larger"><img id="page" alt="Five views of the selected detector and two zooms"></a>
+<script>
+const data=/*DATA*/;
+const el=id=>document.getElementById(id);
+const labels={raw:'Original G150',model:'Stellar model',previous:'Previous residual',hybrid:'New residual',flat:'After stars and sky'};
+if(data.some(item=>item.ridge))labels.ridge='With ridge fit';
+for(const id of ['before','after']) for(const [key,value] of Object.entries(labels)) el(id).add(new Option(value,key));
+el('before').value='previous'; el('after').value='hybrid';
+function split(){
+  const v=el('range').value/10;
+  el('left').style.clipPath='inset(0 '+(100-v)+'% 0 0)';
+  el('split').style.left=v+'%';
+}
+function show(index){
+  index=(index+data.length)%data.length;
+  const item=data[index], stem=item.stem, page=stem+'_cross_orders.png';
+  el('choose').value=index;
+  el('tag').textContent=item.tag;
+  el('sample').textContent=item.group.toUpperCase();
+  el('file').textContent=stem;
+  for(const key of ['total','center','axis','outer','front','trough']){
+    el(key).textContent=item[key][0];
+    el(key+'R').textContent=item[key][1];
+  }
+  el('page').src=el('open').href=el('larger').href=page;
+  el('fits').href=stem+'_cross_orders.fits';
+  el('ridgefile').hidden=!item.ridge;
+  el('ridgefile').href='ridges/'+stem+'_cross_orders.fits';
+  el('extra').textContent=item.ridge?'The optional fit targets Gaia '+item.star+'. Compare “New residual” and “With ridge fit” to isolate the effect.':'The selected star has no measurable inner wings on this detector.';
+  for(const [id,choice] of [['left','before'],['right','after']]){
+    if(labels.ridge){
+      el(choice).querySelector('option[value="ridge"]').disabled=!item.ridge;
+      if(!item.ridge && el(choice).value==='ridge')el(choice).value=id==='left'?'previous':'hybrid';
+    }
+    const label=el(choice).value;
+    el(id).src=stem+'_'+label+'.png'; el(id).alt=labels[label];
+  }
+  split();
+}
+function update(){show(Number(el('choose').value))}
+el('prev').onclick=()=>show(Number(el('choose').value)-1);
+el('next').onclick=()=>show(Number(el('choose').value)+1);
+for(const id of ['choose','before','after']) el(id).onchange=update;
+el('swap').onclick=()=>{
+  const value=el('before').value;el('before').value=el('after').value;el('after').value=value;update();
+};
+el('range').oninput=split;
+function move(event){
+  const area=el('view').getBoundingClientRect();
+  el('range').value=(event.clientX-area.left)*1000/area.width;
+  split();
+}
+el('view').onpointerdown=event=>{el('view').setPointerCapture(event.pointerId);move(event)};
+el('view').onpointermove=event=>{if(el('view').hasPointerCapture(event.pointerId))move(event)};
+show(0);
+</script>
+</html>

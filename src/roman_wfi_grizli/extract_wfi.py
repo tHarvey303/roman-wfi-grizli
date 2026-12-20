@@ -327,6 +327,17 @@ def _paths(args, element, sources, reference, flux_path, registration_path=None)
     return outputs
 
 
+def _contamination(path, exposure):
+    """Keep cross-order models paired with the exact input they represent."""
+    data, header = fits.getdata(path, header=True)
+    if header.get("IMTYPE") == "CROSSORD" and (
+        header.get("EXPOSURE") != exposure.path.name or header.get("DETECTOR") != exposure.detector
+        or header.get("DISPERSE") != exposure.element
+    ):
+        raise ValueError(f"{path} is a cross-order model for a different exposure than {exposure.path.name}.")
+    return data
+
+
 def run(args, *, reference_dirs=None, full_paths=False):
     """Extract all exposures, using a common disperser and one registration per frame."""
     # Commissioning scripts also pass namespaces created before these options.
@@ -471,7 +482,7 @@ def run(args, *, reference_dirs=None, full_paths=False):
                 warnings.warn(f"{exposure.path.name}: extrapolating registration outside the {hull} hull "
                               f"for {', '.join(outside)}.")
             common = dict(dq=exposure.dq, bad_bits=args.bad_bits, min_profile_coverage=args.min_profile_coverage,
-                          contamination=fits.getdata(args.contamination[i]) if args.contamination else None)
+                          contamination=_contamination(args.contamination[i], exposure) if args.contamination else None)
             overlaps = None
             if args.catalogue:
                 overlaps, neighbours = _search(
